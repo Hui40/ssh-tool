@@ -1,0 +1,1092 @@
+#!/usr/bin/env bash
+# ============================================================
+#  ssht - SSH 工具箱  v1.0.0
+#  仓库: https://github.com/Hui40/ssh-tool
+#  支持: Termux (Android) / Alpine / Debian-Ubuntu / 其他常见 Linux
+#
+#  用法:
+#    ssht                    进入交互菜单
+#    ssht connect <名称>     直连已保存的主机
+#    ssht clean <host>       删除某主机的 known_hosts 缓存
+#    ssht clean all --yes    清空全部 known_hosts 缓存
+#    ssht list               列出 known_hosts 中的主机
+#    ssht deps [--yes]       检查/安装依赖
+#    ssht update             从 GitHub 更新到最新版
+#    ssht uninstall          卸载（只删本工具自有数据）
+#    ssht version | help
+# ============================================================
+
+VERSION="1.0.0"
+REPO_RAW="https://raw.githubusercontent.com/Hui40/ssh-tool/main"
+
+# ---------- 路径 ----------
+SSH_DIR="${HOME}/.ssh"
+KNOWN_HOSTS="${SSH_DIR}/known_hosts"
+SSH_CONFIG="${SSH_DIR}/config"
+HOSTS_DB="${SSH_DIR}/ssht_hosts"      # 常用主机: name|host|port|user
+PASS_DB="${SSH_DIR}/ssht_pass"        # 保存的密码: host|port|user|base64(pw)
+LOG_FILE="${SSH_DIR}/ssht.log"
+KEY_DIR="${SSH_DIR}"
+
+# ---------- 颜色 ----------
+setup_colors() {
+    if [[ -t 1 && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]]; then
+        C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'
+        C_BLU=$'\033[34m'; C_CYN=$'\033[36m'; C_BOLD=$'\033[1m'; C_RST=$'\033[0m'
+    else
+        C_RED=; C_GRN=; C_YEL=; C_BLU=; C_CYN=; C_BOLD=; C_RST=
+    fi
+}
+
+info()  { printf '%s[信息]%s %s\n' "$C_BLU" "$C_RST" "$*"; }
+ok()    { printf '%s[成功]%s %s\n' "$C_GRN" "$C_RST" "$*"; }
+warn()  { printf '%s[警告]%s %s\n' "$C_YEL" "$C_RST" "$*" >&2; }
+err()   { printf '%s[错误]%s %s\n' "$C_RED" "$C_RST" "$*" >&2; }
+
+# ---------- 基础工具 ----------
+require_bash() {
+    if [[ -z "${BASH_VERSION:-}" ]]; then
+        echo "ssht 需要 bash 运行，请用: bash ssht" >&2
+        exit 1
+    fi
+}
+
+clear_screen() {
+    if [[ -t 1 && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]] && command -v clear >/dev/null 2>&1; then
+        clear
+    else
+        printf '\n'
+    fi
+}
+
+pause() { [[ -t 0 ]] || return 0; read -r -p "按回车键继续..." _ || true; }
+
+# 确认: 0=是 1=否；非交互默认否
+confirm() {
+    local prompt="$1" ans=""
+    [[ -t 0 ]] || return 1
+    read -r -p "$prompt [y/N]: " ans || return 1
+    [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+log_action() {
+    ensure_ssh_dir || return 0
+    printf '%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+ensure_ssh_dir() {
+    [[ -d "$SSH_DIR" ]] || mkdir -p "$SSH_DIR" 2>/dev/null || return 1
+    chmod 700 "$SSH_DIR" 2>/dev/null || true
+    return 0
+}
+
+# 首次运行迁移旧的 sshlist 数据
+ensure_data() {
+    ensure_ssh_dir || return 1
+    if [[ ! -f "$HOSTS_DB" && -f "$SSH_DIR/sshlist_hosts" ]]; then
+        cp -f "$SSH_DIR/sshlist_hosts" "$HOSTS_DB" 2>/dev/null && info "已迁移旧主机库 sshlist_hosts -> ssht_hosts"
+    fi
+    if [[ ! -f "$PASS_DB" && -f "$SSH_DIR/sshlist_pass" ]]; then
+        cp -f "$SSH_DIR/sshlist_pass" "$PASS_DB" 2>/dev/null && info "已迁移旧密码库 sshlist_pass -> ssht_pass"
+    fi
+    chmod 600 "$HOSTS_DB" "$PASS_DB" 2>/dev/null || true
+    return 0
+}
+
+require_ssh() {
+    command -v ssh >/dev/null 2>&1 && return 0
+    err "未找到 ssh 命令。可在菜单「3) 依赖检查/安装」自动安装，或手动安装 openssh。"
+    return 1
+}
+
+# ---------- 依赖管理 ----------
+detect_pm() {
+    if [[ -n "${PREFIX:-}" && "$PREFIX" == *com.termux* && -x "${PREFIX}/bin/pkg" ]]; then
+        echo pkg
+    elif command -v apk >/dev/null 2>&1; then echo apk
+    elif command -v apt-get >/dev/null 2>&1; then echo apt
+    elif command -v dnf >/dev/null 2>&1; then echo dnf
+    elif command -v yum >/dev/null 2>&1; then echo yum
+    elif command -v pacman >/dev/null 2>&1; then echo pacman
+    else echo ""
+    fi
+}
+
+# 命令 -> 包名（按包管理器）
+pkg_for() {
+    local cmd="$1" pm="$2"
+    case "$pm" in
+        pkg)
+            case "$cmd" in
+                ssh|ssh-keygen|ssh-copy-id) echo openssh ;;
+                sshpass) echo sshpass ;;
+                curl) echo curl ;;
+                base64) echo coreutils ;;
+            esac ;;
+        apk)
+            case "$cmd" in
+                ssh|ssh-keygen|ssh-copy-id) echo openssh-client ;;
+                sshpass) echo sshpass ;;
+                curl) echo curl ;;
+                base64) echo coreutils ;;
+            esac ;;
+        apt|dnf|yum)
+            case "$cmd" in
+                ssh|ssh-keygen|ssh-copy-id) echo openssh-client ;;
+                sshpass) echo sshpass ;;
+                curl) echo curl ;;
+                base64) echo coreutils ;;
+            esac ;;
+        pacman)
+            case "$cmd" in
+                ssh|ssh-keygen|ssh-copy-id) echo openssh ;;
+                sshpass) echo sshpass ;;
+                curl) echo curl ;;
+                base64) echo coreutils ;;
+            esac ;;
+    esac
+}
+
+DEP_CMDS=(ssh ssh-keygen base64 sshpass ssh-copy-id curl)
+MISSING=()
+check_deps() {
+    MISSING=()
+    local c
+    for c in "${DEP_CMDS[@]}"; do
+        command -v "$c" >/dev/null 2>&1 || MISSING+=("$c")
+    done
+    [[ ${#MISSING[@]} -eq 0 ]]
+}
+
+# install_deps [--yes]
+install_deps() {
+    local auto="${1:-}"
+    local pm
+    pm="$(detect_pm)"
+    check_deps && { ok "依赖已齐全。"; return 0; }
+
+    if [[ -z "$pm" ]]; then
+        err "未识别包管理器，请手动安装缺失命令：${MISSING[*]}"
+        return 1
+    fi
+
+    local -a pkgs=()
+    local m pkg
+    for m in "${MISSING[@]}"; do
+        pkg="$(pkg_for "$m" "$pm")"
+        [[ -z "$pkg" ]] && continue
+        if ! printf '%s\n' "${pkgs[@]}" 2>/dev/null | grep -qx "$pkg"; then
+            pkgs+=("$pkg")
+        fi
+    done
+    info "缺失命令: ${MISSING[*]}"
+    info "包管理器: $pm   将安装: ${pkgs[*]:-（无需安装）}"
+
+    if [[ "$auto" != "--yes" ]]; then
+        confirm "现在安装这些依赖？" || { info "已跳过安装。"; return 1; }
+    fi
+
+    local rc=0
+    case "$pm" in
+        pkg)  pkg install -y "${pkgs[@]}" ;;
+        apk)  apk add --no-cache "${pkgs[@]}" ;;
+        apt)
+            if [[ "${EUID:-1}" -eq 0 ]]; then
+                apt-get update -y && apt-get install -y "${pkgs[@]}"
+            elif command -v sudo >/dev/null 2>&1; then
+                sudo apt-get update -y && sudo apt-get install -y "${pkgs[@]}"
+            else
+                err "需要 root 或 sudo 才能安装依赖。"
+                return 1
+            fi ;;
+        dnf)  dnf install -y "${pkgs[@]}" ;;
+        yum)  yum install -y "${pkgs[@]}" ;;
+        pacman) pacman -S --noconfirm "${pkgs[@]}" ;;
+        *)    err "不支持的包管理器: $pm"; return 1 ;;
+    esac
+    rc=$?
+
+    if [[ $rc -eq 0 ]]; then
+        ok "依赖安装完成。"
+        log_action "install deps: ${pkgs[*]} ($pm)"
+    else
+        err "依赖安装失败（退出码 $rc），请手动执行上面的安装命令。"
+    fi
+    return $rc
+}
+
+deps_menu() {
+    clear_screen
+    printf '%s===== 依赖检查 / 安装 =====%s\n' "$C_BOLD" "$C_RST"
+    local pm
+    pm="$(detect_pm)"
+    info "包管理器: ${pm:-未识别}"
+    if check_deps; then
+        ok "所有依赖均已安装：ssh / ssh-keygen / sshpass / ssh-copy-id / curl / base64"
+    else
+        local m pkg
+        for m in "${MISSING[@]}"; do
+            pkg="$(pkg_for "$m" "$pm")"
+            printf '  缺失: %-12s -> 安装包: %s\n' "$m" "${pkg:-未知，请手动安装}"
+        done
+        echo
+        install_deps
+    fi
+    pause
+}
+
+# 启动时仅强制检查必需项（ssh / ssh-keygen）
+startup_deps() {
+    local miss=() c
+    for c in ssh ssh-keygen; do
+        command -v "$c" >/dev/null 2>&1 || miss+=("$c")
+    done
+    if [[ ${#miss[@]} -gt 0 ]]; then
+        warn "缺少必需依赖: ${miss[*]}"
+        if confirm "是否现在自动安装依赖？"; then
+            install_deps --yes
+        fi
+    fi
+}
+
+# ---------- 排版工具 ----------
+term_width() {
+    local w=""
+    if command -v tput >/dev/null 2>&1; then w="$(tput cols 2>/dev/null)"; fi
+    [[ "$w" =~ ^[0-9]+$ ]] || w="${COLUMNS:-}"
+    [[ "$w" =~ ^[0-9]+$ ]] || w=48
+    (( w < 30 )) && w=30
+    printf '%s' "$w"
+}
+
+hr_line() { printf '%*s\n' "${1:-48}" '' | tr ' ' '-'; }
+
+wrap_csv() {
+    local s="$1" width="$2" line="" t cand
+    local -a toks=()
+    local IFS=','
+    read -ra toks <<< "$s"
+    for t in "${toks[@]}"; do
+        t="${t#"${t%%[![:space:]]*}"}"
+        t="${t%"${t##*[![:space:]]}"}"
+        [[ -z "$t" ]] && continue
+        if [[ -z "$line" ]]; then
+            line="$t"
+        else
+            cand="$line, $t"
+            if (( ${#cand} <= width )); then line="$cand"; else printf '%s\n' "$line"; line="$t"; fi
+        fi
+    done
+    [[ -n "$line" ]] && printf '%s\n' "$line"
+}
+
+print_host_entry() {
+    local idx="$1" host="$2" cnt="$3" types="$4" W="$5" nm="${6:-}"
+    local shown="$host"
+    [[ "$host" == \|1\|* ]] && shown="[哈希] ${host:0:22}… （无法还原IP）"
+    local avail line
+    if [[ -n "$nm" ]]; then
+        printf '  %s%2d%s  %s%s%s\n' "$C_CYN" "$idx" "$C_RST" "$C_BOLD" "$nm" "$C_RST"
+        printf '        %s · %s 条\n' "$shown" "$cnt"
+        avail=$(( W - 8 )); (( avail < 12 )) && avail=12
+        while IFS= read -r line; do printf '        %s\n' "$line"; done < <(wrap_csv "$types" "$avail")
+    else
+        printf '  %s%2d%s  %s%s%s\n' "$C_CYN" "$idx" "$C_RST" "$C_BOLD" "$shown" "$C_RST"
+        avail=$(( W - 14 - ${#cnt} )); (( avail < 12 )) && avail=12
+        local sp first=1
+        sp="$(printf '%*s' $(( 8 + ${#cnt} + 6 )) '')"
+        while IFS= read -r line; do
+            if (( first )); then
+                printf '        %s%s%s 条 · %s\n' "$C_YEL" "$cnt" "$C_RST" "$line"; first=0
+            else
+                printf '%s%s\n' "$sp" "$line"
+            fi
+        done < <(wrap_csv "$types" "$avail")
+    fi
+}
+
+print_saved_entry() {
+    local idx="$1" name="$2" host="$3" port="$4" user="$5" pwflag="${6:-}"
+    printf '  %s%2d%s  %s%s%s\n' "$C_CYN" "$idx" "$C_RST" "$C_BOLD" "${name:-未命名}" "$C_RST"
+    local extra=""
+    [[ "$pwflag" == "1" ]] && extra="  ${C_GRN}[已存密码]${C_RST}"
+    printf '        %s:%s  %s%s\n' "$host" "$port" "${user:--}" "$extra"
+}
+
+# ---------- known_hosts 解析 ----------
+parse_known_hosts() {
+    [[ -s "$KNOWN_HOSTS" ]] || return 0
+    awk '{
+        if ($1 ~ /^#/) next
+        hf = ($1 ~ /^@/) ? 2 : 1
+        if (NF < hf) next
+        kt = $(hf + 1)
+        n = split($hf, parts, ",")
+        for (i = 1; i <= n; i++) print parts[i] "\t" kt
+    }' "$KNOWN_HOSTS"
+}
+
+ORDER=()
+declare -gA CNT=()
+declare -gA TYPES=()
+
+build_host_arrays() {
+    local filter="${1:-}" lf lh h kt
+    ORDER=(); CNT=(); TYPES=()
+    [[ -s "$KNOWN_HOSTS" ]] || return 0
+    lf="${filter,,}"
+    while IFS=$'\t' read -r h kt; do
+        [[ -z "$h" ]] && continue
+        if [[ -n "$filter" ]]; then
+            lh="${h,,}"
+            [[ "$lh" == *"$lf"* ]] || continue
+        fi
+        if [[ -z "${CNT[$h]+x}" ]]; then ORDER+=("$h"); CNT[$h]=0; TYPES[$h]=""; fi
+        CNT[$h]=$(( CNT[$h] + 1 ))
+        if [[ ",${TYPES[$h]}," != *",$kt,"* ]]; then
+            TYPES[$h]="${TYPES[$h]:+${TYPES[$h]},}$kt"
+        fi
+    done < <(parse_known_hosts)
+}
+
+delete_host() {
+    local host="$1" tmp
+    [[ -f "$KNOWN_HOSTS" ]] || { warn "known_hosts 不存在，无需清理"; return 1; }
+    tmp="$(mktemp "${KNOWN_HOSTS}.XXXXXX" 2>/dev/null)" || { err "创建临时文件失败"; return 1; }
+    if awk -v target="$host" '
+        {
+            hf = ($1 ~ /^@/) ? 2 : 1
+            if (NF < hf) { print; next }
+            n = split($hf, parts, ",")
+            out = ""; kept = 0
+            for (i = 1; i <= n; i++) { if (parts[i] == target) continue; out = (kept++ ? out "," : "") parts[i] }
+            if (kept == 0) next
+            $hf = out; print
+        }
+    ' OFS=' ' "$KNOWN_HOSTS" > "$tmp"; then
+        cat "$tmp" > "$KNOWN_HOSTS"; rm -f "$tmp"; return 0
+    else
+        rm -f "$tmp"; err "删除失败（awk 处理出错）"; return 1
+    fi
+}
+
+host_in_known_hosts() {
+    local host="$1" port="${2:-22}"
+    [[ -f "$KNOWN_HOSTS" ]] || return 1
+    awk -v h="$host" -v hp="[${host}]:${port}" '
+        { if ($1 ~ /^#/) next; hf = ($1 ~ /^@/) ? 2 : 1; if (NF < hf) next
+          n = split($hf, p, ","); for (i = 1; i <= n; i++) if (p[i] == h || p[i] == hp) found = 1 }
+        END { exit found ? 0 : 1 }
+    ' "$KNOWN_HOSTS"
+}
+
+count_host() {
+    local host="$1"
+    [[ -f "$KNOWN_HOSTS" ]] || { echo 0; return; }
+    awk -v target="$host" '
+        { if ($1 ~ /^#/) next; hf = ($1 ~ /^@/) ? 2 : 1; if (NF < hf) next
+          n = split($hf, p, ","); for (i = 1; i <= n; i++) if (p[i] == target) c++ }
+        END { print c + 0 }
+    ' "$KNOWN_HOSTS"
+}
+
+count_host_port_forms() {
+    local host="$1"
+    [[ -f "$KNOWN_HOSTS" ]] || { echo 0; return; }
+    awk -v h="$host" '
+        { if ($1 ~ /^#/) next; hf = ($1 ~ /^@/) ? 2 : 1; if (NF < hf) next
+          n = split($hf, p, ",")
+          for (i = 1; i <= n; i++) {
+            if (p[i] == h) { c++; continue }
+            if (p[i] ~ /^\[[^]]*\]:[0-9]+$/) { inner = p[i]; sub(/^\[/, "", inner); sub(/\]:[0-9]+$/, "", inner); if (inner == h) c++ }
+          } }
+        END { print c + 0 }
+    ' "$KNOWN_HOSTS"
+}
+
+delete_host_port_forms() {
+    local host="$1" tmp
+    [[ -f "$KNOWN_HOSTS" ]] || return 1
+    tmp="$(mktemp "${KNOWN_HOSTS}.XXXXXX" 2>/dev/null)" || return 1
+    if awk -v h="$host" '
+        {
+            if ($1 ~ /^#/) { print; next }
+            hf = ($1 ~ /^@/) ? 2 : 1
+            if (NF < hf) { print; next }
+            n = split($hf, parts, ",")
+            out = ""; kept = 0
+            for (i = 1; i <= n; i++) {
+                p = parts[i]; drop = 0
+                if (p == h) drop = 1
+                else if (p ~ /^\[[^]]*\]:[0-9]+$/) { inner = p; sub(/^\[/, "", inner); sub(/\]:[0-9]+$/, "", inner); if (inner == h) drop = 1 }
+                if (drop) continue
+                out = (kept++ ? out "," : "") p
+            }
+            if (kept == 0) next
+            $hf = out; print
+        }
+    ' OFS=' ' "$KNOWN_HOSTS" > "$tmp"; then
+        cat "$tmp" > "$KNOWN_HOSTS"; rm -f "$tmp"; return 0
+    else
+        rm -f "$tmp"; return 1
+    fi
+}
+
+# ---------- 清理 known_hosts 子菜单 ----------
+clean_menu() {
+    local filter="" choice idx host shown
+    while true; do
+        clear_screen
+        load_saved_hosts
+        printf '%s===== 清理 known_hosts 缓存 =====%s\n' "$C_BOLD" "$C_RST"
+        if [[ ! -s "$KNOWN_HOSTS" ]]; then
+            info "known_hosts 为空或不存在，无需清理。"; pause; return 0
+        fi
+        [[ -n "$filter" ]] && printf '%s当前筛选: %s%s\n' "$C_CYN" "$filter" "$C_RST"
+        build_host_arrays "$filter"
+        if [[ ${#ORDER[@]} -eq 0 ]]; then
+            info "没有匹配的主机。"
+        else
+            local W; W="$(term_width)"
+            printf '%s共 %d 台主机%s' "$C_BOLD" "${#ORDER[@]}" "$C_RST"
+            [[ -n "$filter" ]] && printf '  （筛选: %s）' "$filter"
+            printf '\n'; hr_line "$W"
+            local i=0 host_nm
+            for host in "${ORDER[@]}"; do
+                i=$((i + 1)); host_nm="$(lookup_saved_name "$host")"
+                print_host_entry "$i" "$host" "${CNT[$host]}" "${TYPES[$host]}" "$W" "$host_nm"
+            done
+            hr_line "$W"
+        fi
+        printf '%s数字%s=删该主机  %sall%s=全删  %sf%s=筛选  %sc%s=清除  %s0%s=返回\n' \
+            "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST"
+        read -r -p "请选择: " choice || return 0
+        case "$choice" in
+            0) return 0 ;;
+            f|F) [[ -t 0 ]] && read -r -p "输入筛选关键词(IP/域名，可部分匹配): " filter ;;
+            c|C) filter="" ;;
+            all|ALL|99)
+                local all_msg="确认清空全部缓存？不可恢复"
+                [[ -n "$filter" ]] && all_msg="注意: 将删除全部主机, 不止筛选结果。$all_msg"
+                if confirm "$all_msg"; then
+                    : > "$KNOWN_HOSTS"; log_action "clean ALL known_hosts"
+                    ok "已清空全部 known_hosts 缓存。"
+                else info "已取消。"; fi
+                pause ;;
+            ''|*[!0-9]*) warn "无效输入：$choice"; pause ;;
+            *)
+                idx=$((choice - 1))
+                if [[ $idx -lt 0 || $idx -ge ${#ORDER[@]} ]]; then warn "编号超出范围"; pause; continue; fi
+                host="${ORDER[$idx]}"; shown="$host"
+                [[ "$host" == \|1\|* ]] && shown="[哈希]${host:0:22}…"
+                local delnm; delnm="$(lookup_saved_name "$host")"
+                if [[ -n "$delnm" ]]; then printf '\n  将删除: %s  (%s)\n' "$delnm" "$shown"; else printf '\n  将删除: %s\n' "$shown"; fi
+                printf '  条目: %s 条 · 密钥: %s\n' "${CNT[$host]}" "${TYPES[$host]}"
+                [[ "$host" == \|1\|* ]] && warn "该记录为哈希主机名，无法还原真实 IP，但按编号删除仍精确有效。"
+                if confirm "确认删除以上记录？"; then
+                    if delete_host "$host"; then
+                        log_action "clean host=$host count=${CNT[$host]}"
+                        if [[ -n "$delnm" ]]; then ok "已删除 $delnm（$shown）的缓存记录。"; else ok "已删除主机 $shown 的缓存记录。"; fi
+                    else err "删除失败。"; fi
+                else info "已取消。"; fi
+                pause ;;
+        esac
+    done
+}
+
+view_known_hosts() {
+    clear_screen
+    printf '%s===== known_hosts 内容 =====%s\n' "$C_BOLD" "$C_RST"
+    if [[ -s "$KNOWN_HOSTS" ]]; then
+        nl -ba "$KNOWN_HOSTS" 2>/dev/null || cat "$KNOWN_HOSTS"
+        printf '\n共 %s 行。\n' "$(wc -l < "$KNOWN_HOSTS" | tr -d ' ')"
+    else
+        info "known_hosts 为空或不存在。"
+    fi
+}
+
+# ---------- 权限检查 ----------
+get_perm() {
+    local f="$1" v
+    v="$(stat -c '%a' "$f" 2>/dev/null)"
+    [[ "$v" =~ ^[0-7]{3,4}$ ]] && printf '%s' "$v"
+}
+check_perms() {
+    local fixed=0
+    if [[ ! -d "$SSH_DIR" ]]; then ensure_ssh_dir; ok "已创建 ~/.ssh 并设为 700"; return 0; fi
+    local p; p="$(get_perm "$SSH_DIR")"
+    if [[ -z "$p" ]]; then info "无法读取 ~/.ssh 权限（stat 不可用），跳过。"
+    elif [[ "$p" != "700" ]]; then chmod 700 "$SSH_DIR" 2>/dev/null && { warn "~/.ssh 权限为 $p，已修复为 700"; fixed=1; }
+    else ok "~/.ssh 权限正确 (700)"; fi
+    local f fp
+    for f in "$KNOWN_HOSTS" "$SSH_CONFIG" "$HOSTS_DB" "$PASS_DB"; do
+        [[ -f "$f" ]] || continue
+        fp="$(get_perm "$f")"
+        if [[ -z "$fp" ]]; then continue
+        elif [[ "$fp" != "600" ]]; then chmod 600 "$f" 2>/dev/null && { warn "$(basename "$f") 权限为 $fp，已修复为 600"; fixed=1; }
+        else ok "$(basename "$f") 权限正确 (600)"; fi
+    done
+    [[ $fixed -eq 0 ]] && info "权限检查完成，无需修复。"
+}
+perms_menu() {
+    clear_screen
+    printf '%s===== ~/.ssh 权限检查 =====%s\n' "$C_BOLD" "$C_RST"
+    check_perms
+    pause
+}
+
+# ---------- 主机库 ----------
+HNAME=(); HHOST=(); HPORT=(); HUSER=()
+load_saved_hosts() {
+    HNAME=(); HHOST=(); HPORT=(); HUSER=()
+    [[ -f "$HOSTS_DB" ]] || return 0
+    local n h p u
+    while IFS='|' read -r n h p u; do
+        [[ -z "$n" || "$n" == \#* ]] && continue
+        HNAME+=("$n"); HHOST+=("$h"); HPORT+=("${p:-22}"); HUSER+=("$u")
+    done < "$HOSTS_DB"
+}
+write_saved_hosts_from_arrays() {
+    ensure_ssh_dir || return 1
+    local i tmp
+    tmp="$(mktemp "${HOSTS_DB}.XXXXXX" 2>/dev/null)" || return 1
+    : > "$tmp"
+    for (( i=0; i<${#HNAME[@]}; i++ )); do
+        printf '%s|%s|%s|%s\n' "${HNAME[$i]}" "${HHOST[$i]}" "${HPORT[$i]}" "${HUSER[$i]}" >> "$tmp"
+    done
+    cat "$tmp" > "$HOSTS_DB"; rm -f "$tmp"; chmod 600 "$HOSTS_DB" 2>/dev/null || true
+}
+
+lookup_saved_name() {
+    local tok="$1" host port i uniq="" uniq_cnt=0
+    [[ ${#HNAME[@]} -gt 0 ]] || return 0
+    [[ "$tok" == \|1\|* ]] && return 0
+    if [[ "$tok" == \[*\]:* ]]; then host="${tok%]:*}"; host="${host#[}"; port="${tok##*]:}"; else host="$tok"; port="22"; fi
+    for (( i=0; i<${#HNAME[@]}; i++ )); do
+        if [[ "${HHOST[$i]}" == "$host" && "${HPORT[$i]}" == "$port" ]]; then printf '%s' "${HNAME[$i]}"; return 0; fi
+    done
+    for (( i=0; i<${#HNAME[@]}; i++ )); do
+        [[ "${HHOST[$i]}" == "$host" ]] && { uniq="${HNAME[$i]}"; uniq_cnt=$((uniq_cnt + 1)); }
+    done
+    (( uniq_cnt == 1 )) && printf '%s' "$uniq"
+    return 0
+}
+
+# ---------- 密码保存 ----------
+b64enc() { printf '%s' "$1" | base64 2>/dev/null | tr -d '\n'; }
+b64dec() { printf '%s' "$1" | base64 -d 2>/dev/null; }
+lookup_password() {
+    local host="$1" port="$2" user="$3" h p u v
+    [[ -f "$PASS_DB" ]] || return 0
+    while IFS='|' read -r h p u v; do
+        [[ "$h" == "$host" && "$p" == "$port" && "$u" == "$user" ]] && { b64dec "$v"; return 0; }
+    done < "$PASS_DB"
+}
+save_password() {
+    local host="$1" port="$2" user="$3" pw="$4" h p u v tmp
+    ensure_ssh_dir || return 1
+    tmp="$(mktemp "${PASS_DB}.XXXXXX" 2>/dev/null)" || return 1
+    : > "$tmp"
+    if [[ -f "$PASS_DB" ]]; then
+        while IFS='|' read -r h p u v; do
+            [[ "$h" == "$host" && "$p" == "$port" && "$u" == "$user" ]] && continue
+            printf '%s|%s|%s|%s\n' "$h" "$p" "$u" "$v" >> "$tmp"
+        done < "$PASS_DB"
+    fi
+    [[ -n "$pw" ]] && printf '%s|%s|%s|%s\n' "$host" "$port" "$user" "$(b64enc "$pw")" >> "$tmp"
+    cat "$tmp" > "$PASS_DB"; rm -f "$tmp"; chmod 600 "$PASS_DB" 2>/dev/null || true
+}
+clear_password() { save_password "$1" "$2" "$3" ""; }
+has_password() { [[ -n "$(lookup_password "$1" "$2" "$3")" ]]; }
+
+# ---------- 连接 ----------
+do_connect() {
+    local name="$1" host="$2" port="$3" user="$4"
+    [[ -n "$host" ]] || { err "主机为空"; return 1; }
+    require_ssh || { pause; return 1; }
+    port="${port:-22}"
+    local target="$host"; [[ -n "$user" ]] && target="${user}@${host}"
+
+    local pw has_pw=0
+    pw="$(lookup_password "$host" "$port" "$user")"
+    local -a sshcmd
+    if [[ -n "$pw" ]]; then
+        if command -v sshpass >/dev/null 2>&1; then
+            has_pw=1; export SSHPASS="$pw"
+            sshcmd=(sshpass -e ssh -o StrictHostKeyChecking=accept-new -p "$port" "$target")
+            info "连接 $name -> $target:$port（使用已保存密码）"
+        else
+            warn "检测到已保存密码，但未安装 sshpass，改为普通连接（需手动输入）。"
+            warn "可在菜单「3) 依赖检查/安装」安装 sshpass。"
+            sshcmd=(ssh -o StrictHostKeyChecking=accept-new -p "$port" "$target")
+            info "连接 $name -> $target:$port"
+        fi
+    else
+        sshcmd=(ssh -o StrictHostKeyChecking=accept-new -p "$port" "$target")
+        info "连接 $name -> $target:$port"
+    fi
+    log_action "connect $name -> $target:$port"
+
+    local errf rc
+    errf="$(mktemp 2>/dev/null)"
+    if [[ -n "$errf" ]]; then "${sshcmd[@]}" 2>"$errf"; else "${sshcmd[@]}"; fi
+    rc=$?
+
+    if (( rc != 0 )) && [[ -n "$errf" ]] && grep -qE 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed' "$errf" 2>/dev/null; then
+        info "检测到 $host 的主机密钥已变化，自动清理旧缓存后重连..."
+        log_action "auto-clean stale hostkey $host:$port"
+        local khkey="$host"; [[ "$port" != "22" ]] && khkey="[${host}]:${port}"
+        command -v ssh-keygen >/dev/null 2>&1 && ssh-keygen -R "$khkey" >/dev/null 2>&1
+        delete_host_port_forms "$host"
+        if [[ -n "$errf" ]]; then "${sshcmd[@]}" 2>"$errf"; else "${sshcmd[@]}"; fi
+        rc=$?
+    elif (( rc != 0 )) && [[ -n "$errf" && -s "$errf" ]]; then
+        sed 's/^/[ssh] /' "$errf" >&2
+    fi
+    [[ -n "$errf" ]] && rm -f "$errf"
+    (( has_pw == 1 )) && unset SSHPASS
+    echo; info "ssh 退出码: $rc"; pause
+    return $rc
+}
+
+connect_menu() {
+    local choice n
+    while true; do
+        clear_screen
+        printf '%s===== 连接服务器 =====%s\n' "$C_BOLD" "$C_RST"
+        load_saved_hosts
+        if [[ ${#HNAME[@]} -eq 0 ]]; then
+            info "还没有保存的主机。"
+        else
+            local W; W="$(term_width)"
+            printf '%s共 %d 台已保存主机%s\n' "$C_BOLD" "${#HNAME[@]}" "$C_RST"; hr_line "$W"
+            local i=0 pwflag
+            for n in "${HNAME[@]}"; do
+                pwflag=0; has_password "${HHOST[$i]}" "${HPORT[$i]}" "${HUSER[$i]}" && pwflag=1
+                print_saved_entry "$((i + 1))" "$n" "${HHOST[$i]}" "${HPORT[$i]}" "${HUSER[$i]}" "$pwflag"
+                i=$((i + 1))
+            done
+            hr_line "$W"
+        fi
+        printf '%s数字%s=连接  %sn%s=新增  %sm%s=手动  %sp%s=密码\n' "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST"
+        printf '%sr%s=改名  %sd%s=删除  %s0%s=返回\n' "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST"
+        read -r -p "请选择: " choice || return 0
+        case "$choice" in
+            0) return 0 ;;
+            n|N)
+                local name host port user j dup=-1 savepw="" oldh="" oldp="" oldu=""
+                [[ -t 0 ]] || continue
+                read -r -p "别名(如 我的小鸡): " name
+                read -r -p "主机/IP: " host
+                read -r -p "端口[22]: " port
+                read -r -p "用户名[root]: " user
+                read -r -s -p "登录密码（回车跳过，不显示）: " savepw; echo
+                [[ -z "$name" || -z "$host" ]] && { warn "别名和主机不能为空"; pause; continue; }
+                for (( j=0; j<${#HNAME[@]}; j++ )); do [[ "${HNAME[$j]}" == "$name" ]] && { dup=$j; break; }; done
+                if (( dup >= 0 )); then
+                    warn "名称 '$name' 已存在（${HHOST[$dup]}:${HPORT[$dup]}）"
+                    confirm "用新信息覆盖这台主机？" || { info "已取消。"; pause; continue; }
+                    oldh="${HHOST[$dup]}"; oldp="${HPORT[$dup]}"; oldu="${HUSER[$dup]}"
+                    HHOST[$dup]="$host"; HPORT[$dup]="${port:-22}"; HUSER[$dup]="${user:-root}"
+                else
+                    HNAME+=("$name"); HHOST+=("$host"); HPORT+=("${port:-22}"); HUSER+=("${user:-root}")
+                fi
+                if write_saved_hosts_from_arrays; then
+                    if (( dup >= 0 )) && [[ "$oldh" != "$host" || "$oldp" != "${port:-22}" || "$oldu" != "${user:-root}" ]]; then
+                        clear_password "$oldh" "$oldp" "$oldu"
+                    fi
+                    if [[ -n "$savepw" ]]; then
+                        save_password "$host" "${port:-22}" "${user:-root}" "$savepw"
+                        warn "密码以 base64 明文存于 $PASS_DB(权限600)，仅本机可读；更安全的是密钥登录。"
+                        command -v sshpass >/dev/null 2>&1 || warn "尚未安装 sshpass，自动登录前请先安装（菜单 3）。"
+                    fi
+                    log_action "save host=$name ($host:${port:-22} user=${user:-root})"
+                    ok "已保存主机 $name"
+                else err "保存失败"; fi
+                pause ;;
+            m|M)
+                [[ -t 0 ]] || continue
+                local mh mp mu
+                read -r -p "主机/IP: " mh
+                read -r -p "端口[22]: " mp
+                read -r -p "用户名[root]: " mu
+                [[ -z "$mh" ]] && continue
+                do_connect "手动" "$mh" "${mp:-22}" "${mu:-root}" ;;
+            p|P)
+                if [[ ${#HNAME[@]} -eq 0 ]]; then warn "没有可设置密码的主机"; pause; continue; fi
+                [[ -t 0 ]] || continue
+                read -r -p "要设置/清除密码的编号: " choice
+                if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#HNAME[@]} )); then
+                    local idx=$((choice - 1)) npw
+                    read -r -s -p "新密码（留空=清除，不显示）: " npw; echo
+                    if [[ -z "$npw" ]]; then
+                        clear_password "${HHOST[$idx]}" "${HPORT[$idx]}" "${HUSER[$idx]}"
+                        log_action "clear password ${HNAME[$idx]}"; ok "已清除 ${HNAME[$idx]} 的密码"
+                    else
+                        save_password "${HHOST[$idx]}" "${HPORT[$idx]}" "${HUSER[$idx]}" "$npw"
+                        warn "密码以 base64 明文存于 $PASS_DB(权限600)；更安全的是密钥登录。"
+                        command -v sshpass >/dev/null 2>&1 || warn "尚未安装 sshpass（菜单 3 安装）。"
+                        log_action "set password ${HNAME[$idx]}"; ok "已保存 ${HNAME[$idx]} 的密码"
+                    fi
+                else warn "编号无效"; fi
+                pause ;;
+            d|D)
+                if [[ ${#HNAME[@]} -eq 0 ]]; then warn "没有可删除的主机"; pause; continue; fi
+                [[ -t 0 ]] || continue
+                read -r -p "要删除的编号: " choice
+                if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#HNAME[@]} )); then
+                    local idx=$((choice - 1))
+                    if confirm "删除主机 ${HNAME[$idx]}（${HHOST[$idx]}:${HPORT[$idx]}）？"; then
+                        local delname="${HNAME[$idx]}" delh="${HHOST[$idx]}" delp="${HPORT[$idx]}" delu="${HUSER[$idx]}"
+                        local -a nN=() nH=() nP=() nU=(); local j
+                        for (( j=0; j<${#HNAME[@]}; j++ )); do
+                            (( j == idx )) && continue
+                            nN+=("${HNAME[$j]}"); nH+=("${HHOST[$j]}"); nP+=("${HPORT[$j]}"); nU+=("${HUSER[$j]}")
+                        done
+                        HNAME=("${nN[@]}"); HHOST=("${nH[@]}"); HPORT=("${nP[@]}"); HUSER=("${nU[@]}")
+                        write_saved_hosts_from_arrays; clear_password "$delh" "$delp" "$delu"
+                        log_action "delete host $delname"; ok "已删除 $delname"
+                    fi
+                else warn "编号无效"; fi
+                pause ;;
+            r|R)
+                if [[ ${#HNAME[@]} -eq 0 ]]; then warn "没有可改名的主机"; pause; continue; fi
+                [[ -t 0 ]] || continue
+                read -r -p "要改名的编号: " choice
+                if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#HNAME[@]} )); then
+                    local idx=$((choice - 1)) newname j dup=-1
+                    read -r -p "新名称（当前 ${HNAME[$idx]}）: " newname
+                    [[ -z "$newname" ]] && { info "已取消。"; pause; continue; }
+                    for (( j=0; j<${#HNAME[@]}; j++ )); do [[ $j -ne $idx && "${HNAME[$j]}" == "$newname" ]] && { dup=$j; break; }; done
+                    if (( dup >= 0 )); then warn "名称 '$newname' 已被其它主机使用"; pause; continue; fi
+                    local old="${HNAME[$idx]}"; HNAME[$idx]="$newname"
+                    write_saved_hosts_from_arrays; log_action "rename $old -> $newname"; ok "已重命名：$old -> $newname"
+                else warn "编号无效"; fi
+                pause ;;
+            ''|*[!0-9]*) warn "无效输入"; pause ;;
+            *)
+                local idx=$((choice - 1))
+                if (( idx >= 0 && idx < ${#HNAME[@]} )); then do_connect "${HNAME[$idx]}" "${HHOST[$idx]}" "${HPORT[$idx]}" "${HUSER[$idx]}"
+                else warn "编号超出范围"; pause; fi ;;
+        esac
+    done
+}
+
+# ---------- 复制公钥 ----------
+copy_id_menu() {
+    clear_screen
+    printf '%s===== 复制公钥到服务器 (ssh-copy-id) =====%s\n' "$C_BOLD" "$C_RST"
+    local pub
+    pub="$(ls "$KEY_DIR"/*.pub 2>/dev/null | head -n1)"
+    if [[ -z "$pub" ]]; then warn "未找到公钥，请先到「4) 生成 SSH 密钥」。"; pause; return 0; fi
+    info "使用公钥: $pub"
+    [[ -t 0 ]] || return 0
+    local host port user
+    read -r -p "目标主机/IP: " host
+    read -r -p "端口[22]: " port
+    read -r -p "用户名[root]: " user
+    [[ -z "$host" ]] && return 0
+    port="${port:-22}"; user="${user:-root}"
+    require_ssh || { pause; return 0; }
+    log_action "copy-id $pub -> $user@$host:$port"
+    if command -v ssh-copy-id >/dev/null 2>&1; then
+        ssh-copy-id -i "$pub" -p "$port" "${user}@${host}"
+    else
+        info "未找到 ssh-copy-id，改用 authorized_keys 追加方式。"
+        ssh -p "$port" "${user}@${host}" \
+            'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys' < "$pub"
+    fi
+    info "命令退出码: $?"; pause
+}
+
+# ---------- 生成密钥 ----------
+generate_key() {
+    clear_screen
+    printf '%s===== 生成 SSH 密钥 =====%s\n' "$C_BOLD" "$C_RST"
+    if ! command -v ssh-keygen >/dev/null 2>&1; then err "未找到 ssh-keygen（菜单 3 安装 openssh）。"; pause; return 0; fi
+    [[ -t 0 ]] || return 0
+    local type comment out
+    read -r -p "密钥类型 (ed25519/rsa) [ed25519]: " type; type="${type:-ed25519}"
+    read -r -p "注释/邮箱: " comment
+    read -r -p "输出文件 [~/.ssh/id_${type}]: " out; out="${out:-$KEY_DIR/id_${type}}"; out="${out/#\~/$HOME}"
+    if [[ -e "$out" ]]; then warn "文件已存在: $out"; confirm "覆盖现有密钥？" || { info "已取消。"; pause; return 0; }; fi
+    ensure_ssh_dir
+    if [[ -n "$comment" ]]; then ssh-keygen -t "$type" -C "$comment" -f "$out"; else ssh-keygen -t "$type" -f "$out"; fi
+    if [[ $? -eq 0 ]]; then ok "密钥已生成。公钥内容："; cat "${out}.pub" 2>/dev/null; log_action "generate key $type $out"; else err "密钥生成失败。"; fi
+    pause
+}
+
+# ---------- SSH 配置管理 ----------
+view_config() {
+    clear_screen
+    printf '%s===== SSH 配置文件 =====%s\n' "$C_BOLD" "$C_RST"
+    if [[ -s "$SSH_CONFIG" ]]; then nl -ba "$SSH_CONFIG"; else info "配置文件为空或不存在: $SSH_CONFIG"; fi
+}
+validate_config() {
+    [[ -f "$SSH_CONFIG" ]] || { info "配置不存在，视为通过。"; return 0; }
+    command -v ssh >/dev/null 2>&1 || { warn "未找到 ssh，跳过语法校验。"; return 0; }
+    local errfile rc
+    errfile="$(mktemp 2>/dev/null)" || return 0
+    ssh -G -F "$SSH_CONFIG" ssht-validate >/dev/null 2>"$errfile"; rc=$?
+    if [[ $rc -ne 0 ]]; then err "配置语法可能有误:"; cat "$errfile"; rm -f "$errfile"; return 1; fi
+    rm -f "$errfile"; ok "配置语法校验通过。"; return 0
+}
+add_host_block() {
+    clear_screen
+    printf '%s===== 新增 Host 配置块 =====%s\n' "$C_BOLD" "$C_RST"
+    [[ -t 0 ]] || return 0
+    local alias hostname user port ident
+    read -r -p "Host 别名 (如 myserver): " alias
+    [[ -z "$alias" ]] && { warn "别名不能为空"; pause; return 0; }
+    read -r -p "HostName (IP/域名): " hostname
+    read -r -p "User [root]: " user
+    read -r -p "Port [22]: " port
+    read -r -p "IdentityFile [~/.ssh/id_ed25519]: " ident
+    user="${user:-root}"; port="${port:-22}"; ident="${ident:-~/.ssh/id_ed25519}"
+    ensure_ssh_dir
+    {
+        printf '\nHost %s\n' "$alias"
+        [[ -n "$hostname" ]] && printf '    HostName %s\n' "$hostname"
+        printf '    User %s\n    Port %s\n    IdentityFile %s\n' "$user" "$port" "$ident"
+    } >> "$SSH_CONFIG"
+    chmod 600 "$SSH_CONFIG" 2>/dev/null || true
+    log_action "add config Host $alias"; ok "已追加 Host $alias 配置块。"; validate_config; pause
+}
+delete_host_block() {
+    clear_screen
+    printf '%s===== 删除 Host 配置块 =====%s\n' "$C_BOLD" "$C_RST"
+    [[ -f "$SSH_CONFIG" ]] || { info "配置不存在。"; pause; return 0; }
+    local -a aliases=() lines=(); local ln alias
+    while IFS=: read -r ln alias; do aliases+=("$alias"); lines+=("$ln"); done < <(awk 'tolower($1)=="host" {print NR":"$2}' "$SSH_CONFIG")
+    if [[ ${#aliases[@]} -eq 0 ]]; then info "未找到 Host 配置块。"; pause; return 0; fi
+    local i=0
+    for alias in "${aliases[@]}"; do printf '%3d) %s  (第 %s 行)\n' "$((i + 1))" "$alias" "${lines[$i]}"; i=$((i + 1)); done
+    [[ -t 0 ]] || return 0
+    local choice
+    read -r -p "要删除的编号 (0 取消): " choice
+    [[ "$choice" == "0" || -z "$choice" ]] && return 0
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#aliases[@]} )); then warn "编号无效"; pause; return 0; fi
+    local start_ln="${lines[$((choice - 1))]}" target="${aliases[$((choice - 1))]}"
+    confirm "删除 Host $target 配置块？" || { info "已取消。"; pause; return 0; }
+    local tmp; tmp="$(mktemp 2>/dev/null)" || return 0
+    awk -v s="$start_ln" 'tolower($1)=="host" { if (NR>s && inblk) inblk=0 } NR==s { inblk=1; next } !inblk { print }' "$SSH_CONFIG" > "$tmp"
+    cat "$tmp" > "$SSH_CONFIG"; rm -f "$tmp"
+    log_action "delete config Host $target"; ok "已删除 Host $target。"; validate_config; pause
+}
+edit_config() {
+    clear_screen
+    ensure_ssh_dir
+    local editor="${EDITOR:-}"
+    if [[ -z "$editor" ]]; then for e in nano vi vim; do command -v "$e" >/dev/null 2>&1 && { editor="$e"; break; }; done; fi
+    if [[ -z "$editor" ]]; then err "未找到编辑器 (nano/vi/vim)。"; pause; return 0; fi
+    [[ -f "$SSH_CONFIG" ]] || : > "$SSH_CONFIG"; chmod 600 "$SSH_CONFIG" 2>/dev/null || true
+    "$editor" "$SSH_CONFIG"; log_action "edit config $editor"; validate_config; pause
+}
+config_menu() {
+    local choice
+    while true; do
+        clear_screen
+        printf '%s===== SSH 配置管理 =====%s\n' "$C_BOLD" "$C_RST"
+        echo " 1) 查看配置"; echo " 2) 编辑配置"; echo " 3) 新增 Host 配置块"
+        echo " 4) 删除 Host 配置块"; echo " 5) 校验配置语法"; echo " 0) 返回"
+        read -r -p "请选择: " choice || return 0
+        case "$choice" in
+            1) view_config; pause ;; 2) edit_config ;; 3) add_host_block ;; 4) delete_host_block ;;
+            5) clear_screen; validate_config; pause ;; 0) return 0 ;; *) warn "无效输入"; pause ;;
+        esac
+    done
+}
+
+# ---------- 日志 ----------
+view_log() {
+    clear_screen
+    printf '%s===== 操作日志 (最近 50 条) =====%s\n' "$C_BOLD" "$C_RST"
+    if [[ -s "$LOG_FILE" ]]; then tail -n 50 "$LOG_FILE"; else info "暂无日志。"; fi
+}
+
+# ---------- 自更新 ----------
+ssht_self_path() { readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}"; }
+update_self() {
+    local url="${REPO_RAW}/ssht"
+    local dl=""
+    command -v curl >/dev/null 2>&1 && dl="curl -fsSL"
+    [[ -z "$dl" ]] && command -v wget >/dev/null 2>&1 && dl="wget -qO-"
+    if [[ -z "$dl" ]]; then err "需要 curl 或 wget 才能更新（菜单 3 安装 curl）。"; return 1; fi
+    local tmp; tmp="$(mktemp 2>/dev/null)" || return 1
+    info "从 $url 获取最新版本..."
+    if $dl "$url" > "$tmp" 2>/dev/null && bash -n "$tmp"; then
+        cat "$tmp" > "$(ssht_self_path)" && chmod +x "$(ssht_self_path)"
+        ok "更新完成，请重新运行 ssht。"; log_action "self-update"
+    else
+        err "下载或语法校验失败，未修改现有版本。"
+    fi
+    rm -f "$tmp"
+    pause
+}
+
+# ---------- 卸载 ----------
+uninstall_ssht() {
+    local self; self="$(ssht_self_path)"
+    clear_screen
+    printf '%s===== 卸载 ssht =====%s\n' "$C_BOLD" "$C_RST"
+    echo "将删除以下内容："
+    echo "  - 脚本本体 : $self"
+    echo "  - 主机库   : $HOSTS_DB"
+    echo "  - 密码库   : $PASS_DB"
+    echo "  - 操作日志 : $LOG_FILE"
+    echo
+    echo "以下内容会保留：known_hosts、~/.ssh 下的 SSH 密钥、~/.ssh/config"
+    echo
+    confirm "确认卸载 ssht？" || { info "已取消。"; pause; return 0; }
+    local a=""
+    read -r -p "再次确认，输入 yes 执行卸载: " a
+    [[ "$a" == "yes" ]] || { info "已取消。"; pause; return 0; }
+    rm -f "$HOSTS_DB" "$PASS_DB" "$LOG_FILE"
+    local base; base="$(basename "$self")"
+    local stddir=0 d
+    for d in "/usr/local/bin" "${PREFIX:-/nonexistent}/bin" "$HOME/.local/bin" "$HOME/bin"; do
+        [[ "$self" == "$d/"* ]] && { stddir=1; break; }
+    done
+    if [[ -f "$self" && ( "$base" == ssht || "$base" == ssht.* ) && $stddir -eq 1 ]]; then
+        rm -f "$self"
+        echo "已删除脚本 $self"
+    else
+        warn "脚本不在标准安装目录，未自动删除: $self（请手动删除）"
+    fi
+    echo "卸载完成。"
+    exit 0
+}
+
+# ---------- CLI ----------
+cli_list() {
+    build_host_arrays ""
+    if [[ ${#ORDER[@]} -eq 0 ]]; then echo "(known_hosts 为空)"; return 0; fi
+    load_saved_hosts
+    local W i=0 host nm; W="$(term_width)"
+    for host in "${ORDER[@]}"; do
+        i=$((i + 1)); nm="$(lookup_saved_name "$host")"
+        print_host_entry "$i" "$host" "${CNT[$host]}" "${TYPES[$host]}" "$W" "$nm"
+    done
+}
+cli_clean() {
+    local target="$1" force="$2"
+    if [[ -z "$target" ]]; then err "用法: ssht clean <host> | ssht clean all --yes"; return 1; fi
+    if [[ "$target" == "all" ]]; then
+        [[ "$force" == "--yes" || "$force" == "-y" ]] || { err "清空全部缓存需 --yes: ssht clean all --yes"; return 1; }
+        [[ -f "$KNOWN_HOSTS" ]] && : > "$KNOWN_HOSTS"; log_action "CLI clean ALL"; ok "已清空全部 known_hosts。"; return 0
+    fi
+    local c; c="$(count_host_port_forms "$target")"
+    if [[ "$c" == "0" ]]; then info "known_hosts 中没有主机 $target 的记录。"; return 0; fi
+    if delete_host_port_forms "$target"; then log_action "CLI clean $target count=$c"; ok "已删除 $target 的 $c 条记录。"; return 0; fi
+    err "删除失败。"; return 1
+}
+cli_connect() {
+    local want="$1" i=0 n
+    [[ -z "$want" ]] && { err "用法: ssht connect <已保存名称>"; return 1; }
+    load_saved_hosts
+    for n in "${HNAME[@]}"; do
+        if [[ "$n" == "$want" ]]; then do_connect "$n" "${HHOST[$i]}" "${HPORT[$i]}" "${HUSER[$i]}"; return $?; fi
+        i=$((i + 1))
+    done
+    err "未找到名为 $want 的已保存主机。"; return 1
+}
+usage() {
+    cat <<EOF
+ssht v${VERSION} - SSH 工具箱
+
+用法:
+  ssht                     进入交互式菜单
+  ssht connect <名称>      连接已保存的主机
+  ssht clean <host>        删除某主机的 known_hosts 缓存
+  ssht clean all --yes     清空全部 known_hosts 缓存
+  ssht list                列出 known_hosts 中的主机
+  ssht deps [--yes]        检查/安装依赖
+  ssht update              从 GitHub 更新到最新版
+  ssht uninstall           卸载（只删本工具自有数据）
+  ssht version | help      版本 / 帮助
+
+菜单:
+  1) 连接服务器    2) 更多 SSH 操作    3) 依赖检查/安装    4) 卸载
+
+密码保存:
+  新增主机时可保存登录密码，连接时自动填充（需 sshpass）。
+  密码以 base64 明文存于 ~/.ssh/ssht_pass(权限 600)，仅本机可读。
+  更安全的方式是密钥登录（菜单 2 → 复制公钥 / 生成密钥）。
+EOF
+}
+
+# ---------- 菜单 ----------
+show_menu() {
+    clear_screen
+    local W; W="$(term_width)"
+    printf '%s ssht%s  %sv%s\n' "$C_BOLD" "$C_RST" "$C_YEL" "$VERSION$C_RST"
+    hr_line "$W"
+    echo "  1) 连接服务器"
+    echo "  2) 更多 SSH 操作"
+    echo "  3) 依赖检查/安装"
+    echo "  4) 卸载 ssht"
+    echo "  0) 退出"
+    hr_line "$W"
+}
+
+more_menu() {
+    local choice
+    while true; do
+        clear_screen
+        local W; W="$(term_width)"
+        printf '%s 更多 SSH 操作 %s\n' "$C_BOLD" "$C_RST"; hr_line "$W"
+        echo "  1) 清理 known_hosts 缓存"
+        echo "  2) 查看 known_hosts"
+        echo "  3) 管理 SSH 配置"
+        echo "  4) 生成 SSH 密钥"
+        echo "  5) 复制公钥到服务器"
+        echo "  6) ~/.ssh 权限检查/修复"
+        echo "  7) 查看操作日志"
+        echo "  8) 检查更新"
+        echo "  0) 返回"
+        hr_line "$W"
+        read -r -p "请选择: " choice || return 0
+        case "$choice" in
+            1) clean_menu ;; 2) view_known_hosts; pause ;; 3) config_menu ;;
+            4) generate_key ;; 5) copy_id_menu ;; 6) perms_menu ;;
+            7) view_log; pause ;; 8) update_self ;; 0) return 0 ;;
+            *) warn "无效输入"; pause ;;
+        esac
+    done
+}
+
+main_menu() {
+    ensure_data
+    startup_deps
+    local choice
+    while true; do
+        show_menu
+        read -r -p "请选择: " choice || exit 0
+        case "$choice" in
+            1) connect_menu ;;
+            2) more_menu ;;
+            3) deps_menu ;;
+            4) uninstall_ssht ;;
+            0|q|Q) clear_screen; ok "再见！"; exit 0 ;;
+            *) warn "无效输入: $choice"; pause ;;
+        esac
+    done
+}
+
+# ---------- 入口 ----------
+require_bash
+setup_colors
+ensure_ssh_dir
+
+case "${1:-}" in
+    connect)   ensure_data; cli_connect "$2"; exit $? ;;
+    clean)     cli_clean "$2" "$3"; exit $? ;;
+    list)      ensure_data; cli_list; exit $? ;;
+    deps)      install_deps "$2"; exit $? ;;
+    update)    update_self; exit $? ;;
+    uninstall) uninstall_ssht ;;
+    version|--version|-v) echo "ssht v${VERSION}"; exit 0 ;;
+    help|--help|-h) usage; exit 0 ;;
+    "")        main_menu ;;
+    *)         err "未知参数: $1"; usage; exit 2 ;;
+esac
