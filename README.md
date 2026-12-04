@@ -1,6 +1,6 @@
 # ssht · SSH 工具箱
 
-一个轻量的 SSH 连接与管理脚本，专为 **Termux** 打造，同时兼容 **Alpine / Debian / Ubuntu** 等常见 Linux。
+一个轻量的 SSH 连接与管理脚本：Linux/Termux 用 **Bash** 版，Windows 用 **PowerShell** 版。兼容 **Termux / Alpine / Debian / Ubuntu** 及 Windows 10/11。
 
 日常只需要 `ssht` 一个命令：保存常用主机 → 编号直连，自动处理 `known_hosts` 主机密钥变化，支持密码自动填充、密钥登录、配置管理等。
 
@@ -30,11 +30,32 @@ ssht
 
 ---
 
+## Windows（PowerShell 版）
+
+Windows 10/11 自带 OpenSSH 客户端，直接用 PowerShell 安装即可（无需 WSL / Git Bash）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/Hui40/ssh-tool/main/install.ps1 | iex"
+```
+
+或在仓库目录里执行：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+安装后新开一个终端，运行 `ssht` 即可（安装器会生成 `ssht.cmd` 并把 `%USERPROFILE%\bin` 加入 PATH）。
+
+> Windows 说明：
+> - 依赖系统自带 `ssh.exe` / `ssh-keygen.exe`；缺失时可在「设置 → 应用 → 可选功能」安装 OpenSSH 客户端。
+> - **密码自动填充需要 PuTTY 的 `plink.exe`**（`winget install PuTTY.PuTTY`）；更推荐用**密钥登录**（生成密钥 + 复制公钥）。
+
+---
+
 ## 功能
 
 - **连接服务器**：保存常用主机（名称 / 主机 / 端口 / 用户），输入编号即可连接；支持手动连接、改名、删改、保存密码。
 - **自动处理主机密钥**：连接不再弹出「known_hosts 已有记录，是否清理？」的询问。若因主机密钥变化连不上，会自动清除该主机旧缓存并重连一次。
-- **密码自动填充**：新增主机时可选择保存登录密码，连接时用 `sshpass` 自动填入（需安装 sshpass）。
+- **密码自动填充**：新增主机时可选择保存登录密码。Linux/Termux 用 `sshpass`，Windows 用 PuTTY `plink` 自动填入。
 - **更多 SSH 操作**：
   - 清理 / 查看 `known_hosts`（按编号精确删除，支持 `[ip]:端口`、哈希主机、逗号多主机）
   - 管理 `~/.ssh/config`（查看 / 编辑 / 新增 / 删除 Host 块 / 语法校验）
@@ -109,8 +130,10 @@ ssht uninstall
 ## 目录结构
 
 ```
-ssht          # 主脚本
-install.sh    # 一键安装器
+ssht          # Linux/Termux 主脚本 (Bash)
+install.sh    # Linux/Termux 一键安装器
+ssht.ps1      # Windows 主脚本 (PowerShell)
+install.ps1   # Windows 一键安装器
 README.md
 LICENSE
 ```
