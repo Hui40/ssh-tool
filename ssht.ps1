@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.0.1
+  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.0.2
   仓库: https://github.com/Hui40/ssh-tool
 
   支持 Windows PowerShell 5.1 与 PowerShell 7+。
@@ -28,7 +28,7 @@ $ErrorActionPreference = "Continue"
 # 尽量让中文在 Windows 控制台正确显示
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-$script:Version = "1.0.1"
+$script:Version = "1.0.2"
 $script:RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 $script:PlinkUrl64 = "https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe"
 $script:PlinkUrl32 = "https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe"
@@ -395,19 +395,72 @@ function Get-NewHostKey([string]$hostName, [string]$port) {
         try {
             $tmpErr = [IO.Path]::GetTempFileName()
             $tmpOut = [IO.Path]::GetTempFileName()
-            & $plink -batch -ssh -P $port $hostName 2> $tmpErr 1> $tmpOut | Out-Null
+            & $plink -batch -ssh -P $port $hostName "exit" 2> $tmpErr 1> $tmpOut | Out-Null
             $text = ""
             if (Test-Path $tmpErr) { $text = Get-Content -LiteralPath $tmpErr -Raw }
+            if (Test-Path $tmpOut) { $text += "`n" + (Get-Content -LiteralPath $tmpOut -Raw) }
             Remove-Item -LiteralPath $tmpErr, $tmpOut -Force -ErrorAction SilentlyContinue
-            if ($text -match 'The server''s (\S+) key fingerprint is:\s*\n?\s*(\S+)') {
-                $alg = $matches[1]
+            $fpMatch = [regex]::Match($text, 'SHA256:[A-Za-z0-9+/=]+')
+            if ($fpMatch.Success) {
+                $fingerprint = $fpMatch.Value
+                $alg = ""
+                $algMatch = [regex]::Match($text, "The server's (\S+) key fingerprint is:")
+                if ($algMatch.Success) {
+                    $alg = $algMatch.Groups[1].Value
+                } else {
+                    $algMatch = [regex]::Match($text, '(?m)^\s*(\S+)\s+\d+\s+SHA256:')
+                    if ($algMatch.Success) { $alg = $algMatch.Groups[1].Value }
+                }
                 if ($alg -eq "ssh-ed25519" -or $alg -eq "ssh-rsa" -or $alg -like "ecdsa-*") {
-                    return [pscustomobject]@{ Host = $hostName; KeyType = $alg; PublicKey = ""; Line = ""; Fingerprint = $matches[2] }
+                    return [pscustomobject]@{ Host = $hostName; KeyType = $alg; PublicKey = ""; Line = ""; Fingerprint = $fingerprint }
                 }
             }
         } catch { }
     }
     return $null
+}
+function Get-PublicKeyFromKnownHosts([string]$hostName, [string]$port) {
+    if (-not (Test-Path -LiteralPath $script:KnownHosts)) { return $null }
+    $khkey = if ($port -ne "22") { "[$hostName]:$port" } else { $hostName }
+    $lines = @()
+    $sk = Find-Exe "ssh-keygen"
+    if ($sk) {
+        try { $lines = @(& $sk -F $khkey -f $script:KnownHosts 2>$null) } catch { }
+    }
+    if ($lines.Count -eq 0) {
+        try { $lines = @(Get-Content -LiteralPath $script:KnownHosts) } catch { }
+    }
+    $found = @()
+    foreach ($line in $lines) {
+        if ($line -match '^\s*(\S+)\s+(ssh-ed25519|ecdsa-sha2-nistp\d+|ssh-rsa)\s+(\S+)') {
+            $keyType = $matches[2]
+            $publicKey = $matches[3]
+            $blob = [Convert]::FromBase64String($publicKey)
+            $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($blob)
+            $found += [pscustomobject]@{
+                Host = $hostName
+                KeyType = $keyType
+                PublicKey = $publicKey
+                Fingerprint = "SHA256:" + [Convert]::ToBase64String($hash).TrimEnd('=')
+            }
+        }
+    }
+    if ($found.Count -eq 0) { return $null }
+    return @($found | Sort-Object {
+        if ($_.KeyType -eq "ssh-ed25519") { 0 }
+        elseif ($_.KeyType -eq "ecdsa-sha2-nistp256") { 1 }
+        elseif ($_.KeyType -eq "ssh-rsa") { 3 }
+        else { 2 }
+    } | Select-Object -First 1)[0]
+}
+function Get-HostPublicKeyViaSsh([string]$hostName, [string]$port, [string]$user) {
+    $ssh = Find-Ssh
+    if (-not $ssh) { return Get-PublicKeyFromKnownHosts $hostName $port }
+    $target = if ($user) { "$user@$hostName" } else { $hostName }
+    try {
+        & $ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p $port $target "exit" 1>$null 2>$null
+    } catch { }
+    return Get-PublicKeyFromKnownHosts $hostName $port
 }
 function Remove-OldHostKeyEntries([string]$hostName, [string]$port) {
     $khkey = if ($port -ne "22") { "[$hostName]:$port" } else { $hostName }
@@ -433,6 +486,12 @@ function Remove-OldHostKeyEntries([string]$hostName, [string]$port) {
 }
 function Confirm-HostKeyChange([string]$hostName, [string]$port, [string]$source) {
     $newKey = Get-NewHostKey $hostName $port
+    if ($newKey -and -not $newKey.PublicKey) {
+        $known = Get-PublicKeyFromKnownHosts $hostName $port
+        if ($known -and $known.Fingerprint -eq $newKey.Fingerprint) {
+            $newKey = $known
+        }
+    }
     if (-not $newKey) {
         Warn ("检测到 {0} 的主机密钥不一致，但未能获取新密钥指纹。" -f $hostName)
         Warn "可以使用菜单「清理 known_hosts 缓存」手动删除旧缓存后重试。"
@@ -445,7 +504,7 @@ function Confirm-HostKeyChange([string]$hostName, [string]$port, [string]$source
         $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($blob)
         $fingerprint = "SHA256:" + [Convert]::ToBase64String($hash).TrimEnd('=')
     }
-    Write-Host ("  新指纹(SHA256): {0}" -f $fingerprint) -ForegroundColor Yellow
+    Write-Host ("  新指纹: {0}" -f $fingerprint) -ForegroundColor Yellow
     Write-Host ("  服务器地址: {0}:{1}" -f $hostName, $port) -ForegroundColor DarkGray
     if (-not (Confirm-Action "确认信任新密钥并重连？")) {
         Info "已取消，旧密钥缓存保留。"
@@ -677,22 +736,42 @@ function Connect-Host([string]$name, [string]$hostName, [string]$port, [string]$
             $luser = if ($user) { $user } else { $env:USERNAME }
             Info ("连接 {0} -> {1}:{2}（plink 密码）" -f $name, $target, $port)
             Write-Log ("connect {0} -> {1}:{2} (plink)" -f $name, $target, $port)
-            $plinkOutput = [IO.Path]::GetTempFileName()
-            & $plink -batch -ssh -P $port -l $luser -pw $pw $hostName 2>&1 | Tee-Object -FilePath $plinkOutput | Out-Host
+            $probeOut = [IO.Path]::GetTempFileName()
+            $probeErr = [IO.Path]::GetTempFileName()
+            & $plink -batch -ssh -P $port -l $luser -pw $pw $hostName "exit" 2> $probeErr 1> $probeOut | Out-Null
             $rc = $LASTEXITCODE
-            $plinkText = ""
-            if (Test-Path -LiteralPath $plinkOutput) { $plinkText = Get-Content -LiteralPath $plinkOutput -Raw }
-            Remove-Item -LiteralPath $plinkOutput -ErrorAction SilentlyContinue
-            if ($rc -ne 0 -and $plinkText -match "host key|POTENTIAL SECURITY|identification has changed") {
+            $probeText = ""
+            if (Test-Path -LiteralPath $probeOut) { $probeText = Get-Content -LiteralPath $probeOut -Raw }
+            if (Test-Path -LiteralPath $probeErr) { $probeText += "`n" + (Get-Content -LiteralPath $probeErr -Raw) }
+            Remove-Item -LiteralPath $probeOut, $probeErr -ErrorAction SilentlyContinue
+            if ($rc -ne 0 -and $probeText -match "host key|POTENTIAL SECURITY|identification has changed") {
                 $newKey = Confirm-HostKeyChange $hostName $port "plink"
                 if (-not $newKey) { Pause-UntilEnter; return }
                 $retryKey = if ($newKey.PublicKey) { $newKey.PublicKey } else { $newKey.Fingerprint }
-                & $plink -ssh -P $port -l $luser -pw $pw -hostkey $retryKey $hostName
-                $rc = $LASTEXITCODE
+                & $plink -batch -ssh -P $port -l $luser -pw $pw -hostkey $retryKey $hostName "exit" 2>$null 1>$null | Out-Null
+                $checkRc = $LASTEXITCODE
+                if (-not $newKey.PublicKey) {
+                    $newKey = Get-HostPublicKeyViaSsh $hostName $port $luser
+                    if ($newKey) { $retryKey = $newKey.PublicKey }
+                }
                 $removed = Remove-OldHostKeyEntries $hostName $port
                 if ($newKey.PublicKey) { Save-NewHostKey $hostName $port $newKey }
                 Write-Log ("clean stale hostkey {0}:{1}; PuTTY entries={2}" -f $hostName, $port, $removed.PuttyRemoved)
+                if ($checkRc -ne 0) {
+                    Err "新密钥验证连接失败，旧缓存已清除，请重新连接。"
+                    Pause-UntilEnter
+                    return
+                }
+                Info "已确认新密钥，正在建立交互连接..."
+                & $plink -ssh -P $port -l $luser -pw $pw -hostkey $retryKey $hostName
+                $rc = $LASTEXITCODE
                 if ($rc -eq 0) { Info "本次连接已使用新密钥，旧缓存已替换。" }
+            } elseif ($rc -eq 0) {
+                # 探测已成功；进入正常交互会话。
+                & $plink -ssh -P $port -l $luser -pw $pw $hostName
+                $rc = $LASTEXITCODE
+            } else {
+                if ($probeText) { Write-Host $probeText.Trim() -ForegroundColor DarkYellow }
             }
             Info ("退出码: {0}" -f $rc); Pause-UntilEnter; return
         } else {
