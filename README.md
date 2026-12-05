@@ -49,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 > Windows 说明：
 > - 依赖系统自带 `ssh.exe` / `ssh-keygen.exe`；缺失时可在「设置 → 应用 → 可选功能」安装 OpenSSH 客户端。
-> - **密码自动填充需要 PuTTY 的 `plink.exe`**（`winget install PuTTY.PuTTY`）；更推荐用**密钥登录**（生成密钥 + 复制公钥）。
+> - **密码自动填充在 Windows 需要 PuTTY 的 `plink.exe`**：脚本会在「菜单 3 依赖检查」或首次用密码连接时**自动帮你下载安装**（PuTTY 官方，约 1MB）；也可手动 `winget install PuTTY.PuTTY`。更推荐用**密钥登录**（生成密钥 + 复制公钥）。
 
 ---
 

@@ -30,6 +30,8 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $script:Version = "1.0.0"
 $script:RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
+$script:PlinkUrl64 = "https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe"
+$script:PlinkUrl32 = "https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe"
 
 $script:UserHome = if ($HOME) { $HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
 $script:SshDir    = Join-Path $script:UserHome ".ssh"
@@ -98,6 +100,36 @@ function Find-Exe([string]$name) {
 }
 function Find-Ssh { return (Find-Exe "ssh") }
 
+function Find-Plink {
+    $c = Get-Command plink -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $cands = New-Object System.Collections.Generic.List[string]
+    $cands.Add((Join-Path $script:UserHome "bin\plink.exe"))
+    if ($env:LOCALAPPDATA) { $cands.Add((Join-Path $env:LOCALAPPDATA "ssht\plink.exe")) }
+    foreach ($p in $cands) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
+    return $null
+}
+# 自动下载安装 plink.exe（PuTTY 官方），返回路径；失败返回 $null
+function Install-Plink {
+    $existing = Find-Plink
+    if ($existing) { return $existing }
+    if (-not $script:IsWin) { return $null }
+    $arch = "$env:PROCESSOR_ARCHITECTURE"
+    $url = if ($arch -eq "x86") { $script:PlinkUrl32 } else { $script:PlinkUrl64 }
+    $dir = Join-Path $script:UserHome "bin"
+    try { if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null } } catch { return $null }
+    $dest = Join-Path $dir "plink.exe"
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+        if ((Get-Item -LiteralPath $dest).Length -gt 100000) {
+            if (-not (($env:Path.Split(";")) -contains $dir)) { $env:Path = $env:Path + ";" + $dir }
+            return $dest
+        }
+    } catch {}
+    return $null
+}
+
 function Get-MissingDeps {
     $miss = @()
     if (-not (Find-Exe "ssh")) { $miss += "ssh" }
@@ -135,9 +167,19 @@ function Show-DepsMenu {
         Info ("缺少: " + ($miss -join ", "))
         Install-Deps | Out-Null
     }
-    $plink = Get-Command plink -ErrorAction SilentlyContinue
-    if ($plink) { Ok "已检测到 PuTTY plink（可用于密码自动填充）。" }
-    else { Info "未检测到 plink；如需保存密码自动登录，可安装 PuTTY（winget install PuTTY.PuTTY）。" }
+    $plink = Find-Plink
+    if ($plink) {
+        Ok ("已检测到 PuTTY plink（密码自动填充可用）: " + $plink)
+    } else {
+        Info "未检测到 plink（Windows 下保存密码自动登录需要它）。"
+        if ($script:IsWin) {
+            if (Confirm-Action "现在自动下载安装 plink.exe（约 1MB，来自 PuTTY 官方）？") {
+                $p = Install-Plink
+                if ($p) { Ok ("已安装: " + $p) }
+                else { Warn "自动安装失败；也可手动执行：winget install PuTTY.PuTTY" }
+            }
+        }
+    }
     Pause-UntilEnter
 }
 
@@ -373,16 +415,19 @@ function Connect-Host([string]$name, [string]$hostName, [string]$port, [string]$
     $pw = Get-StoredPassword $hostName $port $user
 
     if ($pw) {
-        $plink = Get-Command plink -ErrorAction SilentlyContinue
+        $plink = Find-Plink
+        if (-not $plink -and $script:IsWin) {
+            Warn "保存的密码需要 PuTTY 的 plink 才能自动填充。"
+            if (Confirm-Action "现在自动下载安装 plink.exe（约 1MB，PuTTY 官方）？") { $plink = Install-Plink }
+        }
         if ($plink) {
             Info ("连接 {0} -> {1}:{2}（plink 密码）" -f $name, $target, $port)
             Write-Log ("connect {0} -> {1}:{2} (plink)" -f $name, $target, $port)
             $luser = if ($user) { $user } else { $env:USERNAME }
-            & $plink.Source -ssh -P $port -l $luser -pw $pw $hostName
+            & $plink -ssh -P $port -l $luser -pw $pw $hostName
             Info ("退出码: {0}" -f $LASTEXITCODE); Pause-UntilEnter; return
         } else {
-            Warn "有保存的密码，但未安装 PuTTY plink，改为普通连接（需手动输入密码）。"
-            Warn "安装后可自动填充：winget install PuTTY.PuTTY"
+            Warn "未安装 plink，改为普通连接（需手动输入密码）。也可在 菜单3 自动安装。"
         }
     }
 
@@ -747,7 +792,8 @@ ssht v$($script:Version) - SSH 工具箱 (PowerShell / Windows)
 
 说明:
   依赖 Windows 自带 OpenSSH（ssh.exe / ssh-keygen.exe）。
-  自动登录密码需 PuTTY 的 plink.exe；更推荐使用 SSH 密钥。
+  自动登录密码需 PuTTY 的 plink.exe，可在「菜单 3 依赖检查」自动安装。
+  更推荐使用 SSH 密钥。
 "@
 }
 
