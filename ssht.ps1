@@ -1,4 +1,4 @@
-#requires -version 5.1
+﻿#requires -version 5.1
 <#
   ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.0.0
   仓库: https://github.com/Hui40/ssh-tool
@@ -25,6 +25,9 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+# 尽量让中文在 Windows 控制台正确显示
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $script:Version = "1.0.0"
 $script:RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 

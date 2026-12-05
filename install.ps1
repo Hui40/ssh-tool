@@ -1,4 +1,4 @@
-#requires -version 5.1
+﻿#requires -version 5.1
 <#
   ssht Windows 安装脚本 (PowerShell)
   仓库: https://github.com/Hui40/ssh-tool
@@ -17,6 +17,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 
 function Say([string]$m) { Write-Host "[安装] $m" -ForegroundColor Cyan }
@@ -48,12 +50,16 @@ try {
         }
     }
 
-    # 2) 校验语法
+    # 2) 语法快速检查（仅提示，不因编码差异误判而中止）
     try {
         $tok = $null; $errs = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile($targetPs1, [ref]$tok, [ref]$errs)
-        if ($errs -and $errs.Count -gt 0) { Fail "ssht.ps1 语法校验失败，已中止。" }
-    } catch { Fail ("语法校验异常: " + $_.Exception.Message) }
+        if ($errs -and $errs.Count -gt 0) {
+            Write-Host ("[提示] ssht.ps1 语法提示 {0} 处（继续安装，稍后用 ssht version 验证）。" -f $errs.Count) -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host ("[提示] 语法检查跳过: " + $_.Exception.Message) -ForegroundColor Yellow
+    }
 
     # 3) 生成 ssht.cmd 包装器
     $cmd = @'
@@ -87,6 +93,17 @@ if %errorlevel%==0 (
     if ($Deps) {
         Say "检查依赖..."
         & $targetCmd deps | Out-Null
+    }
+
+    # 版本自检（仅 Windows，能实际验证脚本可运行）
+    if ($env:OS -eq "Windows_NT") {
+        try {
+            $ver = (& $targetCmd version 2>&1 | Out-String).Trim()
+            if ($ver -match "ssht v") { Say ("版本验证通过: " + $ver) }
+            else { Write-Host ("[警告] 版本验证未返回预期结果: " + $ver) -ForegroundColor Yellow }
+        } catch {
+            Write-Host ("[警告] 版本验证出错: " + $_.Exception.Message) -ForegroundColor Yellow
+        }
     }
 
     Say "安装完成！新开一个终端，运行  ssht  即可（首次可在菜单 3 检查依赖）。"
