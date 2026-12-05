@@ -124,6 +124,8 @@ function Install-Plink {
         Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
         if ((Get-Item -LiteralPath $dest).Length -gt 100000) {
             if (-not (($env:Path.Split(";")) -contains $dir)) { $env:Path = $env:Path + ";" + $dir }
+            # 记录「这份 plink 是脚本装的」，供卸载时精确清理
+            try { Ensure-SshDir; Set-Content -LiteralPath (Join-Path $script:SshDir "ssht_plink_owner") -Value $dest -Encoding UTF8 } catch {}
             return $dest
         }
     } catch {}
@@ -723,19 +725,42 @@ function Uninstall-Ssht {
     Write-Host "===== 卸载 ssht =====" -ForegroundColor White
     $self = $PSCommandPath
     $dir = Split-Path -Parent $self
+    $marker = Join-Path $script:SshDir "ssht_plink_owner"
+    $plinkPath = $null
+    if (Test-Path -LiteralPath $marker) {
+        try { $plinkPath = (Get-Content -LiteralPath $marker -Raw).Trim() } catch {}
+    }
+    $plinkOwned = $false
+    if ($plinkPath -and (Test-Path -LiteralPath $plinkPath)) {
+        $ownedA = Join-Path $script:UserHome "bin\plink.exe"
+        $ownedB = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "ssht\plink.exe" } else { "" }
+        if (($plinkPath -eq $ownedA) -or ($ownedB -and ($plinkPath -eq $ownedB))) { $plinkOwned = $true }
+    }
     Write-Host "将删除以下内容："
     Write-Host ("  - 脚本本体 : " + $self)
     Write-Host ("  - 主机库   : " + $script:HostsDb)
     Write-Host ("  - 密码库   : " + $script:PassDb)
     Write-Host ("  - 操作日志 : " + $script:LogFile)
+    if ($plinkOwned) { Write-Host ("  - 自装 plink: " + $plinkPath) }
     Write-Host ""
-    Write-Host "以下内容会保留：known_hosts、~/.ssh 下的 SSH 密钥、config"
+    Write-Host "以下内容会保留：known_hosts、~/.ssh 下的 SSH 密钥、config；你自己装的 PuTTY/plink 也不会动"
     if (-not (Confirm-Action "确认卸载 ssht？")) { Info "已取消。"; Pause-UntilEnter; return }
     $a = Read-Host "再次确认，输入 yes 执行卸载"
     if ($a -ne "yes") { Info "已取消。"; Pause-UntilEnter; return }
-    foreach ($f in @($script:HostsDb, $script:PassDb, $script:LogFile)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
-    $stdDirs = @((Join-Path $script:UserHome "bin"), (Join-Path $env:LOCALAPPDATA "ssht"))
-    if ($stdDirs -contains $dir) {
+    foreach ($f in @($script:HostsDb, $script:PassDb, $script:LogFile)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } }
+    # 清理脚本自装的 plink（仅在确认属于本工具时）
+    if ($plinkOwned) {
+        Remove-Item -LiteralPath $plinkPath -Force -EA SilentlyContinue
+        Write-Host ("已删除脚本自装的 plink: " + $plinkPath)
+    }
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force -EA SilentlyContinue }
+    # 删除脚本本体与 ssht.cmd（仅标准安装目录）
+    $stdDirs = New-Object System.Collections.Generic.List[string]
+    $stdDirs.Add((Join-Path $script:UserHome "bin"))
+    if ($env:LOCALAPPDATA) { $stdDirs.Add((Join-Path $env:LOCALAPPDATA "ssht")) }
+    $inStd = $false
+    foreach ($sd in $stdDirs) { if ($dir -ieq $sd) { $inStd = $true } }
+    if ($inStd) {
         Remove-Item -LiteralPath $self -Force -EA SilentlyContinue
         Remove-Item -LiteralPath (Join-Path $dir "ssht.cmd") -Force -EA SilentlyContinue
         Write-Host ("已删除脚本目录内容: " + $dir)

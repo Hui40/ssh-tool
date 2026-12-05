@@ -64,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
   - 生成 SSH 密钥、复制公钥到服务器（`ssh-copy-id`）
   - `~/.ssh` 权限检查修复、操作日志
 - **依赖自动检查/安装**：自动识别包管理器（`pkg` / `apk` / `apt` / `dnf` / `yum` / `pacman`），确认后一键安装缺失依赖。
-- **一键卸载**：只删除本工具自身（脚本 + 主机库 + 密码库 + 日志），保留你的 `known_hosts`、SSH 密钥和 `config`。
+- **一键卸载**：删除本工具自身（脚本 + 主机库 + 密码库 + 日志），以及脚本自动安装的 `plink.exe`（若有）；保留你的 `known_hosts`、SSH 密钥和 `config`。
 
 ---
 
@@ -125,7 +125,7 @@ ssht version | help
 ```bash
 ssht uninstall
 ```
-或进入菜单 `4) 卸载 ssht`。只会删除脚本本体与 `ssht_*` 数据文件，**不会**删除 `known_hosts`、SSH 密钥、`config`。
+或进入菜单 `4) 卸载 ssht`。会删除脚本本体与 `ssht_*` 数据文件；若 `plink.exe` 是由本脚本自动安装的，也会一并删除（通过归属标记识别，不会动你自己安装的 PuTTY）。**不会**删除 `known_hosts`、SSH 密钥、`config`。
 
 ---
 
