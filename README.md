@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **处理主机密钥变化**：连接时若发现主机密钥与缓存不一致，会显示新指纹并询问；确认后清除该主机旧缓存（OpenSSH `known_hosts` 和 Windows PuTTY/plink）并重连一次，取消则保留旧缓存。
 - **密码自动填充**：新增主机时可选择保存登录密码。Linux/Termux 用 `sshpass`，Windows 用 PuTTY `plink` 自动填入。
 - **更多 SSH 操作**：
-  - 清理 / 查看主机密钥缓存（OpenSSH `known_hosts`，Windows 版同时显示 PuTTY/plink 缓存；按编号精确删除，支持 `[ip]:端口`、哈希主机、逗号多主机）
+  - 清理 / 查看主机密钥缓存（OpenSSH `known_hosts`，Windows 版同时显示 PuTTY/plink 缓存；同一主机合并为一行，按编号一次删除两种缓存）
   - 管理 `~/.ssh/config`（查看 / 编辑 / 新增 / 删除 Host 块 / 语法校验）
   - 生成 SSH 密钥、复制公钥到服务器（`ssh-copy-id`）
   - `~/.ssh` 权限检查修复、操作日志

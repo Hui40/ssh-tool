@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.0.2
+  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.0.3
   仓库: https://github.com/Hui40/ssh-tool
 
   支持 Windows PowerShell 5.1 与 PowerShell 7+。
@@ -28,7 +28,7 @@ $ErrorActionPreference = "Continue"
 # 尽量让中文在 Windows 控制台正确显示
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-$script:Version = "1.0.2"
+$script:Version = "1.0.3"
 $script:RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 $script:PlinkUrl64 = "https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe"
 $script:PlinkUrl32 = "https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe"
@@ -375,6 +375,90 @@ function Find-PuTTYHostKeyNames([string]$hostName, [string]$port) {
     }
     return $out
 }
+function Get-CleanCacheRows([string]$filter = "") {
+    $arr = Build-HostArrays $filter
+    $puttyEntries = @(Get-PuTTYHostKeyEntries)
+    $puttyGroups = @{}
+    foreach ($e in $puttyEntries) {
+        $key = $e.Host + "|" + $e.Port
+        if (-not $puttyGroups.ContainsKey($key)) {
+            $puttyGroups[$key] = New-Object System.Collections.Generic.List[object]
+        }
+        $puttyGroups[$key].Add($e)
+    }
+    $usedPutty = @{}
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($token in $arr.Order) {
+        $canonical = $null
+        if ($token -match '^\[(.+)\]:(\d+)$') {
+            $canonical = $matches[1] + "|" + $matches[2]
+        } elseif ($token -notlike '|1|*') {
+            $canonical = $token + "|22"
+        }
+        $puttyKey = $null
+        $puttyCount = 0
+        $puttyTypes = @()
+        if ($canonical -and $puttyGroups.ContainsKey($canonical)) {
+            $puttyKey = $canonical
+            $puttyCount = $puttyGroups[$canonical].Count
+            $puttyTypes = @($puttyGroups[$canonical] | ForEach-Object { $_.KeyType } | Select-Object -Unique)
+            $usedPutty[$canonical] = $true
+        }
+        $knownTypes = @($arr.Types[$token])
+        $types = @($knownTypes + $puttyTypes | Select-Object -Unique)
+        $source = if ($puttyKey) { "OpenSSH + PuTTY" } else { "OpenSSH" }
+        $rows.Add([pscustomobject]@{
+            Token = $token
+            PuttyKey = $puttyKey
+            Display = (Format-HostDisplay $token)
+            Alias = (Resolve-HostName $token $true)
+            KnownCount = $arr.Counts[$token]
+            PuttyCount = $puttyCount
+            Types = ($types -join ", ")
+            Source = $source
+        })
+    }
+    foreach ($key in $puttyGroups.Keys) {
+        if ($usedPutty.ContainsKey($key)) { continue }
+        $parts = $key.Split("|")
+        $entryHost = $parts[0]
+        $entryPort = $parts[1]
+        if ($filter) {
+            $lf = $filter.ToLower()
+            $matchesFilter = $entryHost.ToLower().Contains($lf) -or $entryPort.Contains($filter) -or
+                (@($puttyGroups[$key] | Where-Object { $_.KeyType.ToLower().Contains($lf) }).Count -gt 0)
+            if (-not $matchesFilter) { continue }
+        }
+        $display = if ($entryPort -eq "22") { $entryHost } else { "[${entryHost}]:${entryPort}" }
+        $entries = $puttyGroups[$key]
+        $types = @($entries | ForEach-Object { $_.KeyType } | Select-Object -Unique)
+        $rows.Add([pscustomobject]@{
+            Token = $null
+            PuttyKey = $key
+            Display = $display
+            Alias = (Resolve-HostName $display $true)
+            KnownCount = 0
+            PuttyCount = $entries.Count
+            Types = ($types -join ", ")
+            Source = "PuTTY"
+        })
+    }
+    return $rows
+}
+function Remove-CleanCacheRow($row) {
+    $ok = $true
+    if ($row.Token) {
+        if (-not (Remove-KnownHostToken $row.Token)) { $ok = $false }
+    }
+    if ($row.PuttyKey) {
+        $parts = $row.PuttyKey.Split("|")
+        foreach ($keyName in (Find-PuTTYHostKeyNames $parts[0] $parts[1])) {
+            try { Remove-ItemProperty -LiteralPath $script:PuTTYHostKeysPath -Name $keyName -ErrorAction Stop }
+            catch { $ok = $false }
+        }
+    }
+    return $ok
+}
 function Get-NewHostKey([string]$hostName, [string]$port) {
     $sc = Find-Exe "ssh-keyscan"
     if ($sc) {
@@ -419,6 +503,61 @@ function Get-NewHostKey([string]$hostName, [string]$port) {
     }
     return $null
 }
+function Get-PuTTYHostKeyFingerprint([string]$hostName, [string]$port) {
+    $names = @(Find-PuTTYHostKeyNames $hostName $port)
+    if ($names.Count -eq 0) { return "" }
+    try {
+        $props = Get-ItemProperty -LiteralPath $script:PuTTYHostKeysPath
+        $parts = $props.($names[0]).Split(",")
+        if ($parts.Count -lt 2) { return "" }
+        try {
+            $x = [Numerics.BigInteger]::Parse("0" + $parts[0].TrimStart('0x'), [Globalization.NumberStyles]::AllowHexSpecifier)
+            $y = [Numerics.BigInteger]::Parse("0" + $parts[1].TrimStart('0x'), [Globalization.NumberStyles]::AllowHexSpecifier)
+        } catch { return "" }
+        $yBytes = $y.ToByteArray()
+        while ($yBytes.Length -lt 32) { $yBytes += [byte]0 }
+        while ($yBytes.Length -gt 32) { $yBytes = $yBytes[0..($yBytes.Length - 2)] }
+        $sign = if (($x % 2) -eq 1) { 0x80 } else { 0x00 }
+        $yBytes[31] = ($yBytes[31] -band 0x7F) -bor $sign
+        $pub = New-Object byte[] 32
+        [Array]::Copy($yBytes, 0, $pub, 0, 32)
+        $typeBytes = [Text.Encoding]::ASCII.GetBytes("ssh-ed25519")
+        $blob = New-Object byte[] (4 + $typeBytes.Length + 4 + 32)
+        $blob[3] = $typeBytes.Length
+        [Array]::Copy($typeBytes, 0, $blob, 4, $typeBytes.Length)
+        $blob[4 + $typeBytes.Length + 3] = 32
+        [Array]::Copy($pub, 0, $blob, 4 + $typeBytes.Length + 4, 32)
+        $publicKey = [Convert]::ToBase64String($blob)
+        if ($publicKey) {
+            $blob = [Convert]::FromBase64String($publicKey)
+            $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($blob)
+            return "SHA256:" + [Convert]::ToBase64String($hash).TrimEnd('=')
+        }
+    } catch { }
+    return ""
+}
+function Test-AnyHostKeyCached([string]$hostName, [string]$port) {
+    $khkey = if ($port -ne "22") { "[$hostName]:$port" } else { $hostName }
+    $sk = Find-Exe "ssh-keygen"
+    if ($sk -and (Test-Path -LiteralPath $script:KnownHosts)) {
+        try {
+            $scan = @(& $sk -F $khkey -f $script:KnownHosts 2>$null)
+            if ($scan.Count -gt 0) { return $true }
+        } catch { }
+    }
+    return (@(Find-PuTTYHostKeyNames $hostName $port).Count -gt 0)
+}
+function Add-FirstHostKey([string]$hostName, [string]$port, $newKey) {
+    if (-not $newKey) { return }
+    if (-not $newKey.PublicKey -and $newKey.Fingerprint) {
+        $known = Get-PuTTYHostKeyFingerprint $hostName $port
+        if ($known -eq $newKey.Fingerprint) {
+            $newKey = Get-PublicKeyFromKnownHosts $hostName $port
+            if ($newKey -and $newKey.Fingerprint -ne $known) { $newKey = $null }
+        }
+    }
+    if ($newKey -and $newKey.PublicKey) { Save-NewHostKey $hostName $port $newKey }
+}
 function Get-PublicKeyFromKnownHosts([string]$hostName, [string]$port) {
     if (-not (Test-Path -LiteralPath $script:KnownHosts)) { return $null }
     $khkey = if ($port -ne "22") { "[$hostName]:$port" } else { $hostName }
@@ -458,7 +597,7 @@ function Get-HostPublicKeyViaSsh([string]$hostName, [string]$port, [string]$user
     if (-not $ssh) { return Get-PublicKeyFromKnownHosts $hostName $port }
     $target = if ($user) { "$user@$hostName" } else { $hostName }
     try {
-        & $ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p $port $target "exit" 1>$null 2>$null
+        & $ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=10 -p $port $target "exit" 1>$null 2>$null
     } catch { }
     return Get-PublicKeyFromKnownHosts $hostName $port
 }
@@ -572,62 +711,25 @@ function Show-CleanMenu {
     while ($true) {
         Clear-Host
         Write-Host "===== 清理 known_hosts 缓存 =====" -ForegroundColor White
-        $knownHostsExists = (Test-Path -LiteralPath $script:KnownHosts) -and ((Get-Item -LiteralPath $script:KnownHosts).Length -gt 0)
-        $puttyEntries = @(Get-PuTTYHostKeyEntries)
-        $filteredEntries = @($puttyEntries | Where-Object {
-            -not $filter -or $_.Host.ToLower().Contains($filter.ToLower()) -or
-            $_.Port.Contains($filter) -or $_.KeyType.ToLower().Contains($filter.ToLower())
-        })
-        if (-not $knownHostsExists -and $puttyEntries.Count -eq 0) {
+        $rows = @(Get-CleanCacheRows $filter)
+        $allRows = @(Get-CleanCacheRows "")
+        if ($allRows.Count -eq 0) {
             Info "known_hosts 和 PuTTY 缓存均为空或不存在，无需清理。"; Pause-UntilEnter; return
         }
         if ($filter) { Write-Host ("当前筛选: " + $filter) -ForegroundColor Cyan }
-        $arr = Build-HostArrays $filter
-        $puttyGroups = @{}
-        $puttyOrder = New-Object System.Collections.Generic.List[string]
-        $puttyFiltered = $filteredEntries
-        foreach ($e in $puttyFiltered) {
-            $key = $e.Host + "|" + $e.Port
-            if (-not $puttyGroups.ContainsKey($key)) {
-                $puttyGroups[$key] = New-Object System.Collections.Generic.List[object]
-                $puttyOrder.Add($key)
-            }
-            $puttyGroups[$key].Add($e)
-        }
-        if ($arr.Order.Count -eq 0 -and $puttyOrder.Count -eq 0) {
+        if ($rows.Count -eq 0) {
             Info "没有匹配的主机。"
         } else {
             $w = Get-Width
-            Write-Host ("共 {0} 台主机" -f ($arr.Order.Count + $puttyOrder.Count)) -ForegroundColor White
+            Write-Host ("共 {0} 台主机" -f $rows.Count) -ForegroundColor White
             Write-Host (Line $w)
-            for ($i = 0; $i -lt $arr.Order.Count; $i++) {
-                $h = $arr.Order[$i]
-                $nm = Resolve-HostName $h
-                $types = ($arr.Types[$h] -join ", ")
-                if ($nm) {
-                    Write-Host ("  {0,2}  {1}" -f ($i + 1), $nm)
-                    Write-Host ("        {0} · {1} 条 · OpenSSH" -f (Format-HostDisplay $h), $arr.Counts[$h])
-                    Write-Host ("        {0}" -f $types)
-                } else {
-                    Write-Host ("  {0,2}  {1}" -f ($i + 1), (Format-HostDisplay $h))
-                    Write-Host ("        {0} 条 · OpenSSH · {1}" -f $arr.Counts[$h], $types)
-                }
-            }
-            for ($j = 0; $j -lt $puttyOrder.Count; $j++) {
-                $key = $puttyOrder[$j]
-                $parts = $key.Split("|")
-                $entryHost = $parts[0]
-                $entryPort = $parts[1]
-                $entries = $puttyGroups[$key]
-                $nm = Resolve-HostName $(if ($entryPort -eq "22") { $entryHost } else { "[${entryHost}]:${entryPort}" }) $true
-                $displayHost = if ($entryPort -eq "22") { $entryHost } else { "[${entryHost}]:${entryPort}" }
-                $types = (($entries | ForEach-Object { $_.KeyType } | Select-Object -Unique) -join ", ")
-                if ($nm) { Write-Host ("  {0,2}  {1}" -f ($arr.Order.Count + $j + 1), $nm) }
-                else { Write-Host ("  {0,2}  {1}" -f ($arr.Order.Count + $j + 1), $displayHost) }
-                $sourceLabel = if ($arr.Order.Contains($displayHost) -or $arr.Order.Contains($entryHost)) { "OpenSSH + PuTTY" } else { "PuTTY" }
-                $entryCount = $entries.Count
-                Write-Host ("        {0} · {1} 条 · {2}" -f $displayHost, $entryCount, $sourceLabel)
-                Write-Host ("        {0}" -f $types)
+            for ($i = 0; $i -lt $rows.Count; $i++) {
+                $row = $rows[$i]
+                $title = if ($row.Alias) { $row.Alias } else { $row.Display }
+                Write-Host ("  {0,2}  {1}" -f ($i + 1), $title)
+                $detail = "{0} · {1} 条 · {2}" -f $row.Display, ($row.KnownCount + $row.PuttyCount), $row.Source
+                Write-Host ("        {0}" -f $detail)
+                Write-Host ("        {0}" -f $row.Types)
             }
             Write-Host (Line $w)
         }
@@ -641,62 +743,31 @@ function Show-CleanMenu {
                 $msg = "确认清空全部缓存？不可恢复"
                 if ($filter) { $msg = "注意: 将删除全部主机, 不止筛选结果。$msg" }
                 if (Confirm-Action $msg) {
-                    Set-Content -LiteralPath $script:KnownHosts -Value @() -Encoding ASCII
-                    $puttyKeys = @(Get-PuTTYHostKeys)
-                    foreach ($rk in $puttyKeys) {
-                        try { Remove-ItemProperty -LiteralPath $script:PuTTYHostKeysPath -Name $rk -ErrorAction Stop } catch { }
+                    $removed = 0
+                    foreach ($row in @(Get-CleanCacheRows "")) {
+                        if (Remove-CleanCacheRow $row) { $removed++ }
                     }
-                    Write-Log ("clean ALL known_hosts; PuTTY entries=" + $puttyKeys.Count)
-                    Ok ("已清空 known_hosts 和 PuTTY 缓存（PuTTY {0} 条）。" -f $puttyKeys.Count)
+                    Write-Log ("clean ALL cache rows=" + $removed)
+                    Ok ("已清空 known_hosts 和 PuTTY 缓存（{0} 台）。" -f $removed)
                 } else { Info "已取消。" }
                 Pause-UntilEnter
                 break
             }
             "^\d+$" {
                 $idx = [int]$choice - 1
-                if ($idx -lt 0 -or $idx -ge ($arr.Order.Count + $puttyOrder.Count)) { Warn "编号超出范围"; Pause-UntilEnter; break }
-                if ($idx -ge $arr.Order.Count) {
-                    $pKey = $puttyOrder[$idx - $arr.Order.Count]
-                    $pParts = $pKey.Split("|")
-                    $pHost = $pParts[0]
-                    $pPort = $pParts[1]
-                    $pEntries = $puttyGroups[$pKey]
-                    $pToken = if ($pPort -eq "22") { $pHost } else { "[${pHost}]:${pPort}" }
-                    $pNm = Resolve-HostName $pToken $true
-                    Write-Host ""
-                    if ($pNm) { Write-Host ("  将删除: {0}  ({1})" -f $pNm, $pToken) }
-                    else { Write-Host ("  将删除: {0}" -f $pToken) }
-                    $pEntryCount = $pEntries.Count
-                    Write-Host ("  条目: {0} 条 · 密钥: {1} · 来源: PuTTY" -f $pEntryCount, (($pEntries | ForEach-Object { $_.KeyType } | Select-Object -Unique) -join ", "))
-                    if (Confirm-Action "确认删除以上 PuTTY 缓存记录？") {
-                        $removed = 0
-                        foreach ($pe in $pEntries) {
-                            try {
-                                Remove-ItemProperty -LiteralPath $script:PuTTYHostKeysPath -Name $pe.RegistryName -ErrorAction Stop
-                                $removed++
-                            } catch { }
-                        }
-                        Write-Log ("clean PuTTY host={0} removed={1}" -f $pToken, $removed)
-                        if ($removed -gt 0) {
-                            if ($pNm) { Ok ("已删除 {0}（{1}）的 PuTTY 缓存记录。" -f $pNm, $pToken) }
-                            else { Ok ("已删除主机 {0} 的 PuTTY 缓存记录。" -f $pToken) }
-                        } else { Err "删除 PuTTY 缓存失败。" }
-                    } else { Info "已取消。" }
-                    Pause-UntilEnter
-                    break
-                }
-                $hostToken = $arr.Order[$idx]
-                $nm = Resolve-HostName $hostToken
+                if ($idx -lt 0 -or $idx -ge $rows.Count) { Warn "编号超出范围"; Pause-UntilEnter; break }
+                $row = $rows[$idx]
                 Write-Host ""
-                if ($nm) { Write-Host ("  将删除: {0}  ({1})" -f $nm, (Format-HostDisplay $hostToken)) }
-                else { Write-Host ("  将删除: {0}" -f (Format-HostDisplay $hostToken)) }
-                Write-Host ("  条目: {0} 条 · 密钥: {1}" -f $arr.Counts[$hostToken], ($arr.Types[$hostToken] -join ", "))
-                if ($hostToken -like "|1|*") { Warn "该记录为哈希主机名，无法还原真实 IP，但按编号删除仍精确有效。" }
+                if ($row.Alias) { Write-Host ("  将删除: {0}  ({1})" -f $row.Alias, $row.Display) }
+                else { Write-Host ("  将删除: {0}" -f $row.Display) }
+                Write-Host ("  条目: {0} 条 · 密钥: {1} · 来源: {2}" -f ($row.KnownCount + $row.PuttyCount), $row.Types, $row.Source)
+                if ($row.Token -like "|1|*") { Warn "该记录为哈希主机名，无法还原真实 IP，但按编号删除仍精确有效。" }
                 if (Confirm-Action "确认删除以上记录？") {
-                    Remove-KnownHostToken $hostToken | Out-Null
-                    Write-Log ("clean host=$hostToken")
-                    if ($nm) { Ok ("已删除 {0}（{1}）的缓存记录。" -f $nm, (Format-HostDisplay $hostToken)) }
-                    else { Ok ("已删除主机 {0} 的缓存记录。" -f (Format-HostDisplay $hostToken)) }
+                    if (Remove-CleanCacheRow $row) {
+                        Write-Log ("clean cache {0}" -f $row.Display)
+                        if ($row.Alias) { Ok ("已删除 {0}（{1}）的缓存记录。" -f $row.Alias, $row.Display) }
+                        else { Ok ("已删除主机 {0} 的缓存记录。" -f $row.Display) }
+                    } else { Err "删除缓存失败。" }
                 } else { Info "已取消。" }
                 Pause-UntilEnter
                 break
@@ -745,6 +816,13 @@ function Connect-Host([string]$name, [string]$hostName, [string]$port, [string]$
             if (Test-Path -LiteralPath $probeErr) { $probeText += "`n" + (Get-Content -LiteralPath $probeErr -Raw) }
             Remove-Item -LiteralPath $probeOut, $probeErr -ErrorAction SilentlyContinue
             if ($rc -ne 0 -and $probeText -match "host key|POTENTIAL SECURITY|identification has changed") {
+                if (-not (Test-AnyHostKeyCached $hostName $port)) {
+                    $newKey = Get-NewHostKey $hostName $port
+                    Add-FirstHostKey $hostName $port $newKey
+                    & $plink -ssh -P $port -l $luser -pw $pw $hostName
+                    $rc = $LASTEXITCODE
+                    Info ("退出码: {0}" -f $rc); Pause-UntilEnter; return
+                }
                 $newKey = Confirm-HostKeyChange $hostName $port "plink"
                 if (-not $newKey) { Pause-UntilEnter; return }
                 $retryKey = if ($newKey.PublicKey) { $newKey.PublicKey } else { $newKey.Fingerprint }
@@ -787,7 +865,7 @@ function Connect-Host([string]$name, [string]$hostName, [string]$port, [string]$
     $rc = $LASTEXITCODE
     $errText = ""
     if (Test-Path -LiteralPath $errFile) { $errText = (Get-Content -LiteralPath $errFile -Raw) }
-    if ($rc -ne 0 -and $errText -match "REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed") {
+    if ($rc -ne 0 -and $errText -match "REMOTE HOST IDENTIFICATION HAS CHANGED") {
         $newKey = Confirm-HostKeyChange $hostName $port "ssh"
         if (-not $newKey) {
             Err "已保留 known_hosts，连接中止。"
@@ -798,6 +876,24 @@ function Connect-Host([string]$name, [string]$hostName, [string]$port, [string]$
         $removed = Remove-OldHostKeyEntries $hostName $port
         if ($newKey.PublicKey) { Save-NewHostKey $hostName $port $newKey }
         Write-Log ("clean stale hostkey {0}:{1}; PuTTY entries={2}" -f $hostName, $port, $removed.PuttyRemoved)
+        & $ssh @sshArgs 2> $errFile
+        $rc = $LASTEXITCODE
+    } elseif ($rc -ne 0 -and $errText -match "Host key verification failed") {
+        if (Test-AnyHostKeyCached $hostName $port) {
+            $newKey = Confirm-HostKeyChange $hostName $port "ssh"
+            if (-not $newKey) {
+                Err "已保留 known_hosts，连接中止。"
+                Remove-Item -LiteralPath $errFile -ErrorAction SilentlyContinue
+                Pause-UntilEnter
+                return
+            }
+            $removed = Remove-OldHostKeyEntries $hostName $port
+            if ($newKey.PublicKey) { Save-NewHostKey $hostName $port $newKey }
+            Write-Log ("clean stale hostkey {0}:{1}; PuTTY entries={2}" -f $hostName, $port, $removed.PuttyRemoved)
+        } else {
+            $newKey = Get-NewHostKey $hostName $port
+            Add-FirstHostKey $hostName $port $newKey
+        }
         & $ssh @sshArgs 2> $errFile
         $rc = $LASTEXITCODE
     } elseif ($rc -ne 0 -and $errText) {
