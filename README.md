@@ -35,8 +35,10 @@ ssht
 Windows 10/11 自带 OpenSSH 客户端，直接用 PowerShell 安装即可（无需 WSL / Git Bash）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/Hui40/ssh-tool/main/install.ps1 | iex"
+powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/Hui40/ssh-tool/main/install.ps1 -OutFile $env:TEMP\ssht_install.ps1; & $env:TEMP\ssht_install.ps1"
 ```
+
+> 也可用 `... | iex` 直接执行（安装器为纯 ASCII，不会再有 BOM 报错）；但上面的「先存文件再执行」在各版本 PowerShell 下最稳。
 
 或在仓库目录里执行：
 ```powershell

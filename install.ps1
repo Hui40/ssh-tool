@@ -1,28 +1,26 @@
-﻿#requires -version 5.1
+#requires -version 5.1
 <#
-  ssht Windows 安装脚本 (PowerShell)
-  仓库: https://github.com/Hui40/ssh-tool
+  ssht Windows installer (PowerShell)
+  Repo: https://github.com/Hui40/ssh-tool
 
-  用法（任选）:
+  Usage:
     powershell -ExecutionPolicy Bypass -File .\install.ps1
-    powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/Hui40/ssh-tool/main/install.ps1 | iex"
+    powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/Hui40/ssh-tool/main/install.ps1 -OutFile $env:TEMP\ssht_install.ps1; & $env:TEMP\ssht_install.ps1"
 
-  参数:
-    -Deps     安装后自动检查/安装依赖
-    -NoPath   不修改 PATH
+  Options:
+    -Deps     check/install dependencies after install
+    -NoPath   do not modify user PATH
 #>
 param(
     [switch]$Deps,
     [switch]$NoPath
 )
-
 $ErrorActionPreference = "Stop"
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 
-function Say([string]$m) { Write-Host "[安装] $m" -ForegroundColor Cyan }
-function Fail([string]$m) { Write-Host "[错误] $m" -ForegroundColor Red; exit 1 }
+function Say([string]$m)  { Write-Host "[install] $m" -ForegroundColor Cyan }
+function Warn([string]$m) { Write-Host "[warn] $m" -ForegroundColor Yellow }
+function Fail([string]$m) { Write-Host "[error] $m" -ForegroundColor Red; exit 1 }
 
 try {
     $homeDir = if ($HOME) { $HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
@@ -32,81 +30,94 @@ try {
     $targetPs1 = Join-Path $binDir "ssht.ps1"
     $targetCmd = Join-Path $binDir "ssht.cmd"
 
-    # 1) 取 ssht.ps1：优先本地同目录，否则下载
+    # 1) get ssht.ps1: prefer local file next to this script, otherwise download
     $localPs1 = $null
     if ($PSScriptRoot) {
         $cand = Join-Path $PSScriptRoot "ssht.ps1"
         if (Test-Path -LiteralPath $cand) { $localPs1 = $cand }
     }
     if ($localPs1) {
-        Say "使用本地文件: $localPs1"
+        Say "using local file: $localPs1"
         Copy-Item -LiteralPath $localPs1 -Destination $targetPs1 -Force
     } else {
-        Say "下载 ssht.ps1 ..."
+        Say "downloading ssht.ps1 ..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         try {
             Invoke-WebRequest -Uri "$RepoRaw/ssht.ps1" -OutFile $targetPs1 -UseBasicParsing
         } catch {
-            Fail ("下载失败: " + $_.Exception.Message)
+            Fail ("download failed: " + $_.Exception.Message)
         }
     }
 
-    # 2) 语法快速检查（仅提示，不因编码差异误判而中止）
+    # 2) ensure UTF-8 BOM (Windows PowerShell 5.1 needs it to read Chinese correctly)
+    try {
+        $bytes = [IO.File]::ReadAllBytes($targetPs1)
+        $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        if (-not $hasBom) {
+            $txt = [Text.Encoding]::UTF8.GetString($bytes)
+            [IO.File]::WriteAllText($targetPs1, $txt, (New-Object System.Text.UTF8Encoding -ArgumentList $true))
+            Say "re-encoded ssht.ps1 to UTF-8 (BOM)"
+        }
+    } catch {
+        Warn ("BOM check skipped: " + $_.Exception.Message)
+    }
+
+    # 3) lenient syntax check (never abort on encoding false-positive)
     try {
         $tok = $null; $errs = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile($targetPs1, [ref]$tok, [ref]$errs)
         if ($errs -and $errs.Count -gt 0) {
-            Write-Host ("[提示] ssht.ps1 语法提示 {0} 处（继续安装，稍后用 ssht version 验证）。" -f $errs.Count) -ForegroundColor Yellow
+            Warn ("syntax hints: {0} (continuing; verify with 'ssht version')" -f $errs.Count)
         }
     } catch {
-        Write-Host ("[提示] 语法检查跳过: " + $_.Exception.Message) -ForegroundColor Yellow
+        Warn ("syntax check skipped: " + $_.Exception.Message)
     }
 
-    # 3) 生成 ssht.cmd 包装器
-    $cmd = @'
-@echo off
-where pwsh >nul 2>&1
-if %errorlevel%==0 (
-  pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssht.ps1" %*
-) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssht.ps1" %*
-)
-'@
+    # 4) create ssht.cmd wrapper
+    $cmd = @(
+        '@echo off',
+        'where pwsh >nul 2>&1',
+        'if %errorlevel%==0 (',
+        '  pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssht.ps1" %*',
+        ') else (',
+        '  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssht.ps1" %*',
+        ')'
+    )
     Set-Content -LiteralPath $targetCmd -Value $cmd -Encoding ASCII
-    Say "已安装: $targetPs1"
-    Say "已生成: $targetCmd"
+    Say "installed: $targetPs1"
+    Say "created:   $targetCmd"
 
-    # 4) 加入用户 PATH
+    # 5) add to user PATH
     if (-not $NoPath) {
         $cur = [Environment]::GetEnvironmentVariable("Path", "User")
         if (-not $cur) { $cur = "" }
         $parts = $cur.Split(";") | Where-Object { $_ -ne "" }
         if (-not ($parts -contains $binDir)) {
-            $new = (($parts + $binDir) -join ";")
-            [Environment]::SetEnvironmentVariable("Path", $new, "User")
-            Say "已把 $binDir 加入用户 PATH（重开终端后生效）。"
+            [Environment]::SetEnvironmentVariable("Path", (($parts + $binDir) -join ";"), "User")
+            Say "added $binDir to user PATH (reopen terminal)"
         } else {
-            Say "$binDir 已在 PATH 中。"
+            Say "$binDir already in PATH"
         }
         if (-not (($env:Path.Split(";")) -contains $binDir)) { $env:Path = $env:Path + ";" + $binDir }
     }
 
     if ($Deps) {
-        Say "检查依赖..."
+        Say "checking dependencies ..."
         & $targetCmd deps | Out-Null
     }
 
-    # 版本自检（仅 Windows，能实际验证脚本可运行）
+    # 6) version self-check (Windows only)
     if ($env:OS -eq "Windows_NT") {
         try {
             $ver = (& $targetCmd version 2>&1 | Out-String).Trim()
-            if ($ver -match "ssht v") { Say ("版本验证通过: " + $ver) }
-            else { Write-Host ("[警告] 版本验证未返回预期结果: " + $ver) -ForegroundColor Yellow }
+            if ($ver -match "ssht v") { Say "version check OK: $ver" }
+            else { Warn ("version check unexpected: " + $ver) }
         } catch {
-            Write-Host ("[警告] 版本验证出错: " + $_.Exception.Message) -ForegroundColor Yellow
+            Warn ("version check error: " + $_.Exception.Message)
         }
     }
 
-    Say "安装完成！新开一个终端，运行  ssht  即可（首次可在菜单 3 检查依赖）。"
+    Say "done. Open a NEW terminal and run:  ssht"
 } catch {
-    Fail ("安装出错: " + $_.Exception.Message)
+    Fail ("install error: " + $_.Exception.Message)
 }
