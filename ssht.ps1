@@ -136,7 +136,7 @@ function Get-MissingDeps {
     $miss = @()
     if (-not (Find-Exe "ssh")) { $miss += "ssh" }
     if (-not (Find-Exe "ssh-keygen")) { $miss += "ssh-keygen" }
-    return $miss
+    return ,$miss
 }
 function Install-Deps([string]$auto = "") {
     $miss = Get-MissingDeps
@@ -188,7 +188,7 @@ function Show-DepsMenu {
 # ---------------- 主机库 ----------------
 function Get-SavedHosts {
     $list = @()
-    if (-not (Test-Path -LiteralPath $script:HostsDb)) { return $list }
+    if (-not (Test-Path -LiteralPath $script:HostsDb)) { return ,$list }
     foreach ($line in Get-Content -LiteralPath $script:HostsDb) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line.StartsWith("#")) { continue }
@@ -198,7 +198,7 @@ function Get-SavedHosts {
         $user = if ($p.Count -ge 4) { $p[3] } else { "" }
         $list += [pscustomobject]@{ Name = $p[0]; Host = $p[1]; Port = $port; User = $user }
     }
-    return $list
+    return ,$list
 }
 function Save-SavedHosts($list) {
     Ensure-SshDir
