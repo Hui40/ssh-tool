@@ -1,6 +1,6 @@
 # ssht · SSH 工具箱
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-2f81f7?style=flat-square)](https://github.com/Hui40/ssh-tool)
+[![Version](https://img.shields.io/badge/version-v1.1.1-2f81f7?style=flat-square)](https://github.com/Hui40/ssh-tool)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20Windows-3fb950?style=flat-square)](#支持平台)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -41,7 +41,7 @@ ssht
 
 ## 1. 认识 ssht
 
-### 1.1 v1.1.0 功能一览
+### 1.1 v1.1.1 功能一览
 
 **主机管理**
 
@@ -88,7 +88,7 @@ ssht
 
 ### 1.2 这个版本还没有什么
 
-v1.1.0 专注于“连接与管理”，以下功能**尚未实现**，计划在 **v1.2** 提供：
+v1.1.1 专注于“连接与管理”，以下功能**尚未实现**，计划在 **v1.2** 提供：
 
 - `run`（远程执行命令）
 - SSH 隧道 / 端口转发
@@ -96,7 +96,7 @@ v1.1.0 专注于“连接与管理”，以下功能**尚未实现**，计划在
 - `test`（连接测试）
 - `tmux` / `mosh` 会话保持
 
-所以当前不要期待 `ssht run`、`ssht tunnel`、`ssht scp` 之类的命令；这些在 v1.1.0 里不存在。手机切后台断线的问题，v1.1.0 也还没有内置的 tmux/mosh 方案（见 FAQ）。
+所以当前不要期待 `ssht run`、`ssht tunnel`、`ssht scp` 之类的命令；这些在 v1.1.1 里不存在。手机切后台断线的问题，v1.1.1 也还没有内置的 tmux/mosh 方案（见 FAQ）。
 
 ---
 
@@ -333,7 +333,7 @@ ssht update --check
 ssht update
 ```
 
-v1.1.0 的 Windows 版与 Bash 版对齐：更新前比较版本、校验脚本，并保留 `ssht.ps1.bak`。
+v1.1.1 的 Windows 版与 Bash 版对齐：更新前比较版本、校验脚本，并保留 `ssht.ps1.bak`。
 
 **重装**
 
@@ -356,7 +356,7 @@ ssht
 会看到类似下面的界面（具体宽度随终端变化）：
 
 ```text
- ssht ─────────────────────────────── v1.1.0 · 0 台主机 · 密钥策略: accept-new
+ ssht ─────────────────────────────── v1.1.1 · 0 台主机 · 密钥策略: accept-new
   1  连接服务器
   2  SSH 管理
   3  设置与关于
@@ -585,6 +585,8 @@ Host key verification failed
 | `0` | 退出 ssht |
 | `?` | 显示帮助 |
 
+> **输入方式**：所有菜单都是先输入编号或字母，再按回车确认。不会按一下就执行；输错了可以用退格键修改。
+
 主菜单标题右侧会显示版本、主机数量和当前主机密钥策略。
 
 ### 4.2 连接列表
@@ -679,7 +681,7 @@ Host key verification failed
 主菜单按 `3`：
 
 ```text
- 设置与关于 ──────────────────────────── v1.1.0
+ 设置与关于 ──────────────────────────── v1.1.1
   1  默认端口 / 用户名
   2  连接超时与保活
   3  主机密钥策略          accept-new
@@ -991,7 +993,7 @@ Windows 版保存密码后，会用 `plink.exe -pw <密码>` 启动连接。`-pw
 
 ### 6.7 跨平台迁移数据
 
-v1.1.0 **没有** `export` / `import` 命令。需要换设备时，手动复制这几个文件：
+v1.1.1 **没有** `export` / `import` 命令。需要换设备时，手动复制这几个文件：
 
 - `ssht_hosts`
 - `ssht_pass`
@@ -1135,7 +1137,7 @@ ssh -v -p 22 root@你的服务器
 
 这是 Android 的网络与进程管理导致的，不一定是 ssht 的问题。
 
-v1.1.0 **没有内置 tmux / mosh**，计划在 v1.2 提供会话保持能力。当前可以：
+v1.1.1 **没有内置 tmux / mosh**，计划在 v1.2 提供会话保持能力。当前可以：
 
 - 在 Termux 中执行 `termux-wake-lock`，减少后台被挂起。
 - 尽量让 Termux 保持前台，或关闭电池优化。
@@ -1203,7 +1205,7 @@ Copy-Item "$env:USERPROFILE\bin\ssht.ps1.bak" "$env:USERPROFILE\bin\ssht.ps1" -F
 
 ### 8.8 为什么 `ssht run` / `ssht scp` 不能用？
 
-因为 v1.1.0 还没有这些功能。当前版本只有连接、主机库、密钥、`known_hosts`、`config`、设置和更新。`run`、隧道、`scp`、`sftp`、`test`、`tmux`、`mosh` 计划在 v1.2 提供。现在需要传文件时，请直接使用系统的 `scp` / `sftp` 命令。
+因为 v1.1.1 还没有这些功能。当前版本只有连接、主机库、密钥、`known_hosts`、`config`、设置和更新。`run`、隧道、`scp`、`sftp`、`test`、`tmux`、`mosh` 计划在 v1.2 提供。现在需要传文件时，请直接使用系统的 `scp` / `sftp` 命令。
 
 ### 8.9 能连接 Windows 服务器吗？
 
@@ -1211,9 +1213,15 @@ Copy-Item "$env:USERPROFILE\bin\ssht.ps1.bak" "$env:USERPROFILE\bin\ssht.ps1" -F
 
 ---
 
-## 9. 更新日志 v1.1.0
+## 9. 更新日志
 
-### 新增
+### v1.1.1
+
+- **菜单输入改为回车确认**：所有菜单、子菜单、故障恢复菜单不再“按一下键立即执行”。输入编号或字母后按回车才继续，输错可以直接退格修改。Termux / Linux 与 Windows 版同步。
+
+### v1.1.0
+
+#### 新增
 
 - **全新主菜单**：`1 连接服务器` / `2 SSH 管理` / `3 设置与关于` / `h 常用主机` / `0 退出`。
 - **主机库增强**
@@ -1237,7 +1245,7 @@ Copy-Item "$env:USERPROFILE\bin\ssht.ps1.bak" "$env:USERPROFILE\bin\ssht.ps1" -F
 - **自更新增强**：版本号比较、`--check` 只检查、更新保留 `.bak` 备份。
 - **Windows v1.1.0 对齐**：菜单、设置、主机筛选/排序/最近使用、更新检查等与 Bash 版保持一致；保留并增强 PuTTY 主机密钥缓存管理。
 
-### 调整
+#### 调整
 
 - `ssht list` 默认列出**已保存的主机**；`--known` 列 `known_hosts`，`--all` 两者都列。
 - 主菜单标题显示版本、主机数量、当前主机密钥策略。
@@ -1318,7 +1326,7 @@ bash -n install.sh
 - 数据文件字段分隔符是 `|`；别名、主机、用户名中禁止出现 `|`，写入前要校验。
 - 密码只做 base64 编码，不要把它误称为“加密”。
 - 新增功能时同步更新 `ssht help` 与 README，避免文档与实现不一致。
-- v1.1.0 不要提前宣传 `run`、隧道、`scp`、`sftp`、`test`、`tmux`、`mosh`；这些属于 v1.2 计划。
+- v1.1.1 不要提前宣传 `run`、隧道、`scp`、`sftp`、`test`、`tmux`、`mosh`；这些属于 v1.2 计划。
 
 ---
 

@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.1.0
+  ssht.ps1 - SSH 工具箱 (Windows / PowerShell 版)  v1.1.1
   仓库: https://github.com/Hui40/ssh-tool
 
   支持 Windows PowerShell 5.1 与 PowerShell 7+。
@@ -32,7 +32,7 @@ $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-$script:Version = "1.1.0"
+$script:Version = "1.1.1"
 $script:RepoRaw = "https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 $script:PlinkUrl64 = "https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe"
 $script:PlinkUrl32 = "https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe"
@@ -202,32 +202,14 @@ function Write-Prompt([string]$Range) {
     Write-Piece ("请选择 [" + $Range + "]: ") "White"
 }
 function Read-MenuKey {
-    if (-not (Test-Tty)) {
-        $v = $null
-        try { $v = Read-Host } catch { return "0" }
-        if ($null -eq $v) { return "0" }
-        $v = ([string]$v).Trim()
-        if ($v -eq "") { return "enter" }
-        if ($v -match '^[A-Za-z]$') { return $v.ToLower() }
-        return $v
-    }
-    try {
-        $k = [Console]::ReadKey($true)
-        Write-Host ""
-        if ($k.Key -eq [ConsoleKey]::Enter) { return "enter" }
-        if ($k.Key -eq [ConsoleKey]::Escape) { return "esc" }
-        $c = [string]$k.KeyChar
-        if ($c -match '^[A-Za-z]$') { return $c.ToLower() }
-        return $c
-    } catch {
-        $v = $null
-        try { $v = Read-Host } catch { return "0" }
-        if ($null -eq $v) { return "0" }
-        if (-not $v) { return "enter" }
-        $v = ([string]$v).Trim()
-        if ($v -match '^[A-Za-z]$') { return $v.ToLower() }
-        return $v
-    }
+    # 按行读取：输入编号或字母后按回车确认，输错可以退格修改
+    $v = $null
+    try { $v = Read-Host } catch { return "0" }
+    if ($null -eq $v) { return "0" }
+    $v = ([string]$v).Trim()
+    if ($v -eq "") { return "enter" }
+    if ($v -match '^[A-Za-z]$') { return $v.ToLower() }
+    return $v
 }
 function Read-PlainPassword([string]$Prompt) {
     if (Test-Tty) {
@@ -2429,6 +2411,7 @@ function Show-HelpScreen {
     Write-Host "  0      返回 / 退出当前菜单"
     Write-Host "  ?      显示本帮助"
     Write-Host "  回车   确认 / 使用默认值"
+    Write-Host "  输入   输入编号或字母后按回车才执行（输错可退格修改）"
     Write-Host ""
     Write-Host "连接列表"
     Write-Host "  数字   连接该主机"

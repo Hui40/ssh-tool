@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  ssht - SSH 工具箱  v1.1.0
+#  ssht - SSH 工具箱  v1.1.1
 #  仓库: https://github.com/Hui40/ssh-tool
 #  支持: Termux (Android) / Alpine / Debian-Ubuntu / 其他常见 Linux
 #
@@ -17,7 +17,7 @@
 #    ssht version | help
 # ============================================================
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 REPO_RAW="https://raw.githubusercontent.com/Hui40/ssh-tool/main"
 
 # ---------- 路径 ----------
@@ -381,17 +381,12 @@ ui_tag_password() {
     if [[ "${1:-0}" == "1" ]]; then printf '%s[密码]%s' "$C_YEL" "$C_RST"; fi
 }
 
-# 单键读取；非终端时按行读取，便于脚本/测试
+# 按行读取：输入编号或字母后按回车确认，输错可以退格修改
 read_key() {
     local k
-    if [[ -t 0 ]]; then
-        IFS= read -r -s -n1 k || return 1
-        printf '\n' >&2
-        if [[ -z "$k" ]]; then printf 'enter'; else printf '%s' "$k"; fi
-    else
-        IFS= read -r k || return 1
-        printf '%s' "$k"
-    fi
+    IFS= read -r k || return 1
+    k="${k%$'\r'}"
+    if [[ -z "$k" ]]; then printf 'enter'; else printf '%s' "$k"; fi
 }
 
 # ---------- 最近使用 ----------
@@ -1284,6 +1279,7 @@ show_help_screen() {
   0      返回 / 退出当前菜单
   ?      显示本帮助
   回车   确认 / 使用默认值
+  输入   输入编号或字母后按回车才执行（输错可退格修改）
 
 连接列表
   数字   连接该主机
